@@ -35,6 +35,7 @@ $sources = @(
   (Join-Path $PSScriptRoot "Scanner.cs"),
   (Join-Path $PSScriptRoot "Engine.cs"),
   (Join-Path $PSScriptRoot "Updater.cs"),
+  (Join-Path $PSScriptRoot "CaptainsMode.cs"),
   (Join-Path $PSScriptRoot "MainWindow.cs")
 )
 

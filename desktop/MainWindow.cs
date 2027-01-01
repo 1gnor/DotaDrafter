@@ -978,7 +978,7 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        public const string AppVersion = "1.0";
+        public const string AppVersion = "1.1";
         private const int ScanDurationSeconds = 130;
 
         private string baseDir;
@@ -988,6 +988,9 @@ namespace KiruyhaDraft
         private DraftEngine engine;
         private HeroMatcher matcher;
         private ImageCache imgCache;
+        private Grid rootGrid;
+        private CaptainsModeView cmView;
+        private bool cmDemoActive = false;
         private GlobalHotkeyPoller hotkeyPoller;
         private DispatcherTimer scanTimer;
         private DispatcherTimer toastTimer;
@@ -1297,6 +1300,7 @@ namespace KiruyhaDraft
 
         private void Cleanup()
         {
+            try { if (cmView != null) { cmView.DisposeTimers(); cmView = null; } } catch { }
             try { if (overlayWin != null) { overlayWin.Close(); overlayWin = null; } } catch { }
             try { if (scanTimer != null) scanTimer.Stop(); } catch { }
             try { if (hotkeyPoller != null) hotkeyPoller.Dispose(); } catch { }
@@ -1825,9 +1829,41 @@ namespace KiruyhaDraft
             return btn;
         }
 
+        private void ToggleCaptainsModeDemo(bool show)
+        {
+            if (show == cmDemoActive) return;
+            cmDemoActive = show;
+            if (show)
+            {
+                if (cmView == null)
+                {
+                    cmView = new CaptainsModeView(
+                        engine,
+                        imgCache,
+                        myPool,
+                        mySide,
+                        delegate { ToggleCaptainsModeDemo(false); },
+                        delegate { SaveState(); RenderHeroGrid(); RefreshAnalysisAndArena(); },
+                        delegate(string msg) { ShowToast(msg); });
+                    int toastIdx = rootGrid.Children.IndexOf(toastBorder);
+                    if (toastIdx >= 0) rootGrid.Children.Insert(toastIdx, cmView);
+                    else rootGrid.Children.Add(cmView);
+                }
+                pageScroll.Visibility = Visibility.Collapsed;
+                cmView.SetVisible(true);
+            }
+            else
+            {
+                if (cmView != null) cmView.SetVisible(false);
+                pageScroll.Visibility = Visibility.Visible;
+                RenderHeroGrid();
+                RefreshAnalysisAndArena();
+            }
+        }
+
         private void BuildLayout()
         {
-            Grid rootGrid = new Grid();
+            rootGrid = new Grid();
             pageScroll = new ScrollViewer();
             pageScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Visible;
             pageScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
@@ -1912,6 +1948,17 @@ namespace KiruyhaDraft
             brandText.Children.Add(nameTb);
             brandText.Children.Add(verTb);
             brand.Children.Add(brandText);
+
+            System.Windows.Controls.Button cmDemoBtn = MakeFlatButton("CaptainsMode(Demo)", Theme.AccentDim, Theme.Accent, Theme.AccentBorder, new Thickness(10, 5, 10, 5), new CornerRadius(8), delegate { ToggleCaptainsModeDemo(true); });
+            cmDemoBtn.FontSize = 11.5;
+            cmDemoBtn.FontWeight = FontWeights.Medium;
+            cmDemoBtn.Margin = new Thickness(14, 0, 0, 0);
+            cmDemoBtn.VerticalAlignment = VerticalAlignment.Center;
+            cmDemoBtn.ToolTip = "Открыть демо-режим Captains Mode (порядок 7.34+, 14 банов, 10 пиков, таймеры и советы)";
+            cmDemoBtn.MouseEnter += delegate { cmDemoBtn.Background = Theme.Surface3; cmDemoBtn.BorderBrush = Theme.Accent; };
+            cmDemoBtn.MouseLeave += delegate { cmDemoBtn.Background = Theme.AccentDim; cmDemoBtn.BorderBrush = Theme.AccentBorder; };
+            brand.Children.Add(cmDemoBtn);
+
             DockPanel.SetDock(brand, Dock.Left);
             dp.Children.Add(brand);
 
