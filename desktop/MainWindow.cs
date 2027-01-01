@@ -77,7 +77,7 @@ namespace KiruyhaDraft
         public ImageCache(Dispatcher disp)
         {
             dispatcher = disp;
-            cacheDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "kiruyhadraft", "imgcache");
+            cacheDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DotaDrafter", "imgcache");
             try { if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir); } catch { }
             try { ServicePointManager.DefaultConnectionLimit = 12; } catch { }
         }
@@ -206,7 +206,7 @@ namespace KiruyhaDraft
                     req.Proxy = null;
                     req.Timeout = 6000;
                     req.ReadWriteTimeout = 6000;
-                    req.UserAgent = "kiruyhadraft/1.0";
+                    req.UserAgent = "DotaDrafter/1.0";
                     using (WebResponse resp = req.GetResponse())
                     using (Stream rs = resp.GetResponseStream())
                     using (MemoryStream ms = new MemoryStream())
@@ -270,6 +270,13 @@ namespace KiruyhaDraft
 
         public static BitmapSource BuildDotaLogoBitmap(int size)
         {
+            try
+            {
+                byte[] pngBytes = EmbeddedAssets.GetBytes("assets/dotadrafter-logo.png");
+                if (pngBytes != null && pngBytes.Length > 32)
+                    return LoadFromBytes(pngBytes);
+            }
+            catch { }
             try
             {
                 byte[] icoBytes = EmbeddedAssets.GetBytes("assets/dota.ico");
@@ -340,7 +347,7 @@ namespace KiruyhaDraft
             imgCache = ic;
             onCloseRequest = onClose;
 
-            Title = "kiruyhadraft mini";
+            Title = "DotaDrafter mini";
             Width = 680;
             SizeToContent = SizeToContent.Height;
             WindowStyle = WindowStyle.None;
@@ -413,7 +420,7 @@ namespace KiruyhaDraft
                 left.Children.Add(im);
             }
             StackPanel ovTitleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
-            ovTitleStack.Children.Add(new TextBlock { Text = "kiruyhadraft", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, LineHeight = 14 });
+            ovTitleStack.Children.Add(new TextBlock { Text = "DotaDrafter", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, LineHeight = 14 });
             ovTitleStack.Children.Add(new TextBlock { Text = "version " + MainWindow.AppVersion, FontSize = 8.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, Margin = new Thickness(0, 0, 0, 0) });
             left.Children.Add(ovTitleStack);
             statusTb = new TextBlock { Text = "", FontSize = 10.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center };
@@ -1108,7 +1115,7 @@ namespace KiruyhaDraft
         public MainWindow(string dir)
         {
             baseDir = dir;
-            string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "kiruyhadraft");
+            string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DotaDrafter");
             try { if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir); } catch { }
             calPath = CalibrationConfig.GetConfigPath(baseDir);
             statePath = System.IO.Path.Combine(appDir, "state.json");
@@ -1139,7 +1146,7 @@ namespace KiruyhaDraft
 
         private void ConfigureWindow()
         {
-            Title = "kiruyhadraft";
+            Title = "DotaDrafter";
             Width = 1420;
             Height = 880;
             MinWidth = 980;
@@ -1219,7 +1226,7 @@ namespace KiruyhaDraft
                 if (rem <= 0)
                 {
                     scanTimer.Stop();
-                    if (tray != null) tray.Text = "kiruyhadraft";
+                    if (tray != null) tray.Text = "DotaDrafter";
                     ShowToast("Сканирование завершено");
                     return;
                 }
@@ -1261,10 +1268,10 @@ namespace KiruyhaDraft
                 }
             }
             catch { tray.Icon = SystemIcons.Application; }
-            tray.Text = "kiruyhadraft";
+            tray.Text = "DotaDrafter";
             tray.Visible = true;
             System.Windows.Forms.ContextMenu cm = new System.Windows.Forms.ContextMenu();
-            cm.MenuItems.Add("Открыть kiruyhadraft", delegate
+            cm.MenuItems.Add("Открыть DotaDrafter", delegate
             {
                 Dispatcher.BeginInvoke((Action)delegate { Show(); WindowState = WindowState.Normal; Activate(); });
             });
@@ -1425,7 +1432,7 @@ namespace KiruyhaDraft
             scanTimer.Stop();
             scanTimer.Start();
             UpdateHotkeyButtonUI();
-            if (tray != null) tray.Text = "kiruyhadraft — сканирование (2:10)";
+            if (tray != null) tray.Text = "DotaDrafter — сканирование (2:10)";
             ShowToast("Сканирование запущено на 2 мин 10 сек (раз в 2 сек)");
             TriggerScanAsync();
         }
@@ -1869,7 +1876,7 @@ namespace KiruyhaDraft
 
             DockPanel dp = new DockPanel();
 
-            // Left: Dota 2 logo + kiruyhadraft
+            // Left: Dota 2 logo + DotaDrafter
             StackPanel brand = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             BitmapSource logoSrc = ImageCache.BuildDotaLogoBitmap(48);
             if (logoSrc != null)
@@ -1888,7 +1895,7 @@ namespace KiruyhaDraft
             StackPanel brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             TextBlock nameTb = new TextBlock
             {
-                Text = "kiruyhadraft",
+                Text = "DotaDrafter",
                 FontSize = 16,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Theme.Text1,
@@ -3579,8 +3586,27 @@ namespace KiruyhaDraft
                 }
             }
 
+            // One-time seamless migration of settings from old folder name (kiruyhadraft -> DotaDrafter)
+            try
+            {
+                string lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string oldDir = System.IO.Path.Combine(lad, "kiruyhadraft");
+                string newDir = System.IO.Path.Combine(lad, "DotaDrafter");
+                if (Directory.Exists(oldDir))
+                {
+                    if (!Directory.Exists(newDir)) Directory.CreateDirectory(newDir);
+                    foreach (string fn in new string[] { "calibration.json", "state.json", "hero_wr_cache.json", "matchups.json" })
+                    {
+                        string sp = System.IO.Path.Combine(oldDir, fn);
+                        string dp = System.IO.Path.Combine(newDir, fn);
+                        if (File.Exists(sp) && !File.Exists(dp)) File.Copy(sp, dp);
+                    }
+                }
+            }
+            catch { }
+
             bool createdNew;
-            using (Mutex mx = new Mutex(true, "kiruyhadraft_Native_Mutex", out createdNew))
+            using (Mutex mx = new Mutex(true, "DotaDrafter_Native_Mutex", out createdNew))
             {
                 if (!createdNew) return 0;
                 System.Windows.Application app = new System.Windows.Application();

@@ -22,9 +22,9 @@ namespace KiruyhaDraft
     public static class AppUpdater
     {
         public const string RepoOwner = "1gnor";
-        public const string RepoName = "kiruyhadraft";
-        public const string ReleasesApiUrl = "https://api.github.com/repos/1gnor/kiruyhadraft/releases/latest";
-        public const string ReleasesPageUrl = "https://github.com/1gnor/kiruyhadraft/releases/latest";
+        public const string RepoName = "DotaDrafter";
+        public const string ReleasesApiUrl = "https://api.github.com/repos/1gnor/DotaDrafter/releases/latest";
+        public const string ReleasesPageUrl = "https://github.com/1gnor/DotaDrafter/releases/latest";
 
         // Parses strings like "0.9 beta", "v0.9-beta", "v1.0.2", "1.2"
         private static bool TryParseVersion(string raw, out int[] parts, out bool isPreRelease)
@@ -86,7 +86,7 @@ namespace KiruyhaDraft
                     req.Proxy = null;
                     req.Timeout = 7000;
                     req.ReadWriteTimeout = 7000;
-                    req.UserAgent = "kiruyhadraft/" + currentVersion.Replace(" ", "-");
+                    req.UserAgent = "DotaDrafter/" + currentVersion.Replace(" ", "-");
                     req.Accept = "application/vnd.github+json";
 
                     string body;
@@ -129,7 +129,7 @@ namespace KiruyhaDraft
                             {
                                 exeUrl = a.ContainsKey("browser_download_url") ? Convert.ToString(a["browser_download_url"]) : "";
                                 if (a.ContainsKey("size")) exeSize = Convert.ToInt64(a["size"]);
-                                if (string.Equals(name, "kiruyhadraft.exe", StringComparison.OrdinalIgnoreCase)) break;
+                                if (string.Equals(name, "DotaDrafter.exe", StringComparison.OrdinalIgnoreCase)) break;
                             }
                         }
                     }
@@ -163,15 +163,15 @@ namespace KiruyhaDraft
                 try
                 {
                     string currentExe = Process.GetCurrentProcess().MainModule.FileName;
-                    string tmpExe = Path.Combine(Path.GetTempPath(), "kiruyhadraft_update_" + Guid.NewGuid().ToString("N") + ".exe");
-                    string batPath = Path.Combine(Path.GetTempPath(), "kiruyhadraft_apply_" + Guid.NewGuid().ToString("N") + ".cmd");
+                    string tmpExe = Path.Combine(Path.GetTempPath(), "dotadrafter_update_" + Guid.NewGuid().ToString("N") + ".exe");
+                    string batPath = Path.Combine(Path.GetTempPath(), "dotadrafter_apply_" + Guid.NewGuid().ToString("N") + ".cmd");
 
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(info.DownloadUrl);
                     req.Proxy = null;
                     req.Timeout = 30000;
                     req.ReadWriteTimeout = 30000;
                     req.AllowAutoRedirect = true;
-                    req.UserAgent = "kiruyhadraft-updater/1.0";
+                    req.UserAgent = "DotaDrafter-updater/1.0";
 
                     using (WebResponse resp = req.GetResponse())
                     using (Stream rs = resp.GetResponseStream())

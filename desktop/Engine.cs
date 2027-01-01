@@ -243,7 +243,7 @@ namespace KiruyhaDraft
 
         public DraftEngine(string baseDir)
         {
-            string appDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "kiruyhadraft");
+            string appDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DotaDrafter");
             try { if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir); } catch { }
             cacheFilePath = Path.Combine(appDir, "matchups.json");
             wrCacheFilePath = Path.Combine(appDir, "hero_wr_cache.json");
@@ -566,7 +566,7 @@ namespace KiruyhaDraft
                     req.Proxy = null;
                     req.Timeout = 8000;
                     req.ReadWriteTimeout = 8000;
-                    req.UserAgent = "kiruyhadraft/1.0";
+                    req.UserAgent = "DotaDrafter/1.0";
                     string body;
                     using (WebResponse resp = req.GetResponse())
                     using (Stream rs = resp.GetResponseStream())
@@ -684,7 +684,7 @@ namespace KiruyhaDraft
                     {
                         using (WebClient wc = new WebClient())
                         {
-                            wc.Headers.Add("User-Agent", "kiruyhadraft/1.0");
+                            wc.Headers.Add("User-Agent", "DotaDrafter/1.0");
                             string body = wc.DownloadString("https://api.opendota.com/api/heroes/" + id + "/matchups");
                             JavaScriptSerializer js = new JavaScriptSerializer();
                             js.MaxJsonLength = 10 * 1024 * 1024;

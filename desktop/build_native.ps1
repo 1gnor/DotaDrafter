@@ -1,11 +1,12 @@
-﻿# Сборка 100% нативного автономного WPF-приложения kiruyhadraft.exe (без браузера, без HTML/JS, без локального сервера!)
+﻿# Сборка 100% нативного автономного WPF-приложения DotaDrafter.exe (без браузера, без HTML/JS, без локального сервера!)
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $wpf = "$fw\WPF"
 $wm = "C:\Windows\System32\WinMetadata"
 $root = Split-Path -Parent $PSScriptRoot
 $ico = Join-Path $root "assets\dota.ico"
-$out = Join-Path $root "kiruyhadraft.exe"
+$logoPng = Join-Path $root "assets\dotadrafter-logo.png"
+$out = Join-Path $root "DotaDrafter.exe"
 
 $refs = @(
   "/lib:$fw",
@@ -37,7 +38,7 @@ $sources = @(
   (Join-Path $PSScriptRoot "MainWindow.cs")
 )
 
-$rspPath = Join-Path $env:TEMP "kiruyhadraft_native_build.rsp"
+$rspPath = Join-Path $env:TEMP "dotadrafter_native_build.rsp"
 $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add("/nologo")
 $lines.Add("/target:winexe")
@@ -48,6 +49,7 @@ foreach ($r in $refs) { $lines.Add($r) }
 
 $lines.Add("/resource:`"$(Join-Path $root 'data\native_data.json')`",app/data/native_data.json")
 $lines.Add("/resource:`"$ico`",app/assets/dota.ico")
+if (Test-Path $logoPng) { $lines.Add("/resource:`"$logoPng`",app/assets/dotadrafter-logo.png") }
 
 $tplDir = Join-Path $root "templates"
 if (Test-Path $tplDir) {

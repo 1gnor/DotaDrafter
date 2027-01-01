@@ -1,4 +1,4 @@
-name: Release kiruyhadraft
+name: Release DotaDrafter
 
 on:
   push:
@@ -16,22 +16,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build standalone kiruyhadraft.exe
+      - name: Build standalone DotaDrafter.exe
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File desktop\build_native.ps1
-          if (-not (Test-Path "kiruyhadraft.exe")) { throw "Build output missing!" }
+          if (-not (Test-Path "DotaDrafter.exe")) { throw "Build output missing!" }
 
       - name: Run selftest
         shell: powershell
         run: |
-          $p = Start-Process -FilePath ".\kiruyhadraft.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          $p = Start-Process -FilePath ".\DotaDrafter.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Selftest failed with exit code $($p.ExitCode)" }
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: kiruyhadraft.exe
+          files: DotaDrafter.exe
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}

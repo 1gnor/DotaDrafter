@@ -17,8 +17,8 @@ else { [System.IO.File]::WriteAllText($mwPath, $newContent, (New-Object System.T
 if ($LASTEXITCODE -ne 0) { throw "Build failed!" }
 
 $desktop = [Environment]::GetFolderPath("Desktop")
-Copy-Item (Join-Path $root "kiruyhadraft.exe") (Join-Path $desktop "kiruyhadraft.exe") -Force
-Write-Host "Copied kiruyhadraft.exe to $desktop"
+Copy-Item (Join-Path $root "DotaDrafter.exe") (Join-Path $desktop "DotaDrafter.exe") -Force
+Write-Host "Copied DotaDrafter.exe to $desktop"
 
 Push-Location $root
 try {

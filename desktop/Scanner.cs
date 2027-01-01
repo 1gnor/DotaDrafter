@@ -76,7 +76,7 @@ namespace KiruyhaDraft
 
         public static string GetConfigPath(string baseDir)
         {
-            string appDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "kiruyhadraft");
+            string appDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DotaDrafter");
             try { if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir); } catch { }
             return Path.Combine(appDir, "calibration.json");
         }
@@ -709,7 +709,7 @@ namespace KiruyhaDraft
         private static void RunPass(Bitmap[] roleStrips, bool threshold, double hiFrac, int[] roles)
         {
             int cellH;
-            string tmpFile = Path.Combine(Path.GetTempPath(), "kiruyhadraft_roles_" + Guid.NewGuid().ToString("N") + ".png");
+            string tmpFile = Path.Combine(Path.GetTempPath(), "dotadrafter_roles_" + Guid.NewGuid().ToString("N") + ".png");
             try
             {
                 using (Bitmap comp = BuildCompositeRoleImage(roleStrips, threshold, hiFrac, out cellH))
