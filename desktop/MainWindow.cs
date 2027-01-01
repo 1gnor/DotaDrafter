@@ -3564,12 +3564,12 @@ namespace KiruyhaDraft
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls; } catch { }
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            if (!File.Exists(System.IO.Path.Combine(baseDir, "index.html")))
+            if (!File.Exists(System.IO.Path.Combine(baseDir, "data", "native_data.json")))
             {
                 try
                 {
                     DirectoryInfo p = Directory.GetParent(baseDir.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar));
-                    if (p != null && File.Exists(System.IO.Path.Combine(p.FullName, "index.html"))) baseDir = p.FullName;
+                    if (p != null && File.Exists(System.IO.Path.Combine(p.FullName, "data", "native_data.json"))) baseDir = p.FullName;
                 }
                 catch { }
             }
