@@ -1,0 +1,3592 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using System.Windows.Forms;
+
+namespace KiruyhaDraft
+{
+    public static class Theme
+    {
+        public static SolidColorBrush Bg = B("#0E1013");
+        public static SolidColorBrush Surface1 = B("#15181D");
+        public static SolidColorBrush Surface2 = B("#1C2027");
+        public static SolidColorBrush Surface3 = B("#242933");
+        public static SolidColorBrush Border = B("#14EBEEF2");
+        public static SolidColorBrush BorderStrong = B("#29EBEEF2");
+
+        public static SolidColorBrush Text1 = B("#EBEDF0");
+        public static SolidColorBrush Text2 = B("#9BA3AF");
+        public static SolidColorBrush Text3 = B("#68717F");
+
+        public static SolidColorBrush Accent = B("#D4A853");
+        public static SolidColorBrush AccentDim = B("#24D4A853");
+        public static SolidColorBrush AccentBorder = B("#70D4A853");
+        public static SolidColorBrush Radiant = B("#5EA86D");
+        public static SolidColorBrush RadiantDim = B("#245EA86D");
+        public static SolidColorBrush RadiantBorder = B("#595EA86D");
+        public static SolidColorBrush Dire = B("#C95C4E");
+        public static SolidColorBrush DireDim = B("#24C95C4E");
+        public static SolidColorBrush DireBorder = B("#59C95C4E");
+
+        public static SolidColorBrush Str = B("#C76253");
+        public static SolidColorBrush Agi = B("#5EA86D");
+        public static SolidColorBrush Int = B("#5B93C9");
+        public static SolidColorBrush All = B("#B8985A");
+
+        public static SolidColorBrush Transparent = System.Windows.Media.Brushes.Transparent;
+        public static System.Windows.Media.FontFamily Mono = new System.Windows.Media.FontFamily("Consolas");
+        public static System.Windows.Media.FontFamily Sans = new System.Windows.Media.FontFamily("Segoe UI");
+
+        public static SolidColorBrush B(string hex)
+        {
+            SolidColorBrush b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
+            b.Freeze();
+            return b;
+        }
+    }
+
+    public class ImageCache
+    {
+        private readonly object lk = new object();
+        private Dictionary<string, BitmapSource> mem = new Dictionary<string, BitmapSource>();
+        private HashSet<string> failed = new HashSet<string>();
+        private HashSet<string> queued = new HashSet<string>();
+        private Queue<KeyValuePair<string, string>> downloadQueue = new Queue<KeyValuePair<string, string>>();
+        private int activeWorkers = 0;
+        private const int MaxWorkers = 4;
+        private string cacheDir;
+        private Dispatcher dispatcher;
+        public event Action<string, BitmapSource> ImageLoaded;
+
+        public ImageCache(Dispatcher disp)
+        {
+            dispatcher = disp;
+            cacheDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "kiruyhadraft", "imgcache");
+            try { if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir); } catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 12; } catch { }
+        }
+
+        private string KeyToFile(string key)
+        {
+            string safe = key.Replace("/", "_").Replace("\\", "_").Replace(":", "_");
+            return System.IO.Path.Combine(cacheDir, safe + ".png");
+        }
+
+        public BitmapSource GetHeroImage(HeroData hero, out string hdKeyOut)
+        {
+            hdKeyOut = hero != null ? ("hero_hd_" + hero.slug) : "";
+            if (hero == null) return null;
+            string hdKey = hdKeyOut;
+            bool skipDisk = false;
+            lock (lk)
+            {
+                BitmapSource src;
+                if (mem.TryGetValue(hdKey, out src)) return src;
+                skipDisk = failed.Contains(hdKey);
+            }
+
+            if (!skipDisk)
+            {
+                string diskHd = KeyToFile(hdKey);
+                if (File.Exists(diskHd))
+                {
+                    BitmapSource loaded = LoadFromFile(diskHd);
+                    if (loaded != null)
+                    {
+                        lock (lk) { mem[hdKey] = loaded; }
+                        return loaded;
+                    }
+                }
+                QueueDownload(hdKey, hero.img);
+            }
+
+            // Immediately return embedded template portrait (works 100% offline!)
+            string tplKey = "hero_tpl_" + hero.slug;
+            lock (lk)
+            {
+                BitmapSource src;
+                if (mem.TryGetValue(tplKey, out src)) return src;
+            }
+            byte[] bytes = EmbeddedAssets.GetBytes("templates/" + hero.slug + ".png");
+            if (bytes != null)
+            {
+                BitmapSource loaded = LoadFromBytes(bytes);
+                if (loaded != null)
+                {
+                    lock (lk) { mem[tplKey] = loaded; }
+                    return loaded;
+                }
+            }
+            return null;
+        }
+
+        public BitmapSource GetItemImage(ItemData item, out string keyOut)
+        {
+            keyOut = item != null ? ("item_" + item.key) : "";
+            if (item == null) return null;
+            string key = keyOut;
+            lock (lk)
+            {
+                BitmapSource src;
+                if (mem.TryGetValue(key, out src)) return src;
+                if (failed.Contains(key)) return null;
+            }
+            string disk = KeyToFile(key);
+            if (File.Exists(disk))
+            {
+                BitmapSource loaded = LoadFromFile(disk);
+                if (loaded != null)
+                {
+                    lock (lk) { mem[key] = loaded; }
+                    return loaded;
+                }
+            }
+            QueueDownload(key, item.img);
+            return null;
+        }
+
+        private void QueueDownload(string key, string url)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            bool startWorker = false;
+            lock (lk)
+            {
+                if (queued.Contains(key) || mem.ContainsKey(key) || failed.Contains(key)) return;
+                queued.Add(key);
+                downloadQueue.Enqueue(new KeyValuePair<string, string>(key, url));
+                if (activeWorkers < MaxWorkers)
+                {
+                    activeWorkers++;
+                    startWorker = true;
+                }
+            }
+            if (startWorker)
+            {
+                Thread t = new Thread(WorkerLoop);
+                t.IsBackground = true;
+                t.Start();
+            }
+        }
+
+        private void WorkerLoop()
+        {
+            while (true)
+            {
+                KeyValuePair<string, string> job;
+                lock (lk)
+                {
+                    if (downloadQueue.Count == 0)
+                    {
+                        activeWorkers--;
+                        return;
+                    }
+                    job = downloadQueue.Dequeue();
+                }
+
+                BitmapSource loadedBmp = null;
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(job.Value);
+                    req.Proxy = null;
+                    req.Timeout = 6000;
+                    req.ReadWriteTimeout = 6000;
+                    req.UserAgent = "kiruyhadraft/1.0";
+                    using (WebResponse resp = req.GetResponse())
+                    using (Stream rs = resp.GetResponseStream())
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        if (rs != null)
+                        {
+                            rs.CopyTo(ms);
+                            byte[] data = ms.ToArray();
+                            if (data.Length > 200)
+                            {
+                                try { File.WriteAllBytes(KeyToFile(job.Key), data); } catch { }
+                                loadedBmp = LoadFromBytes(data);
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                lock (lk)
+                {
+                    queued.Remove(job.Key);
+                    if (loadedBmp != null) mem[job.Key] = loadedBmp;
+                    else failed.Add(job.Key);
+                }
+
+                if (loadedBmp != null && ImageLoaded != null)
+                {
+                    string k = job.Key;
+                    BitmapSource b = loadedBmp;
+                    dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                    {
+                        if (ImageLoaded != null) ImageLoaded(k, b);
+                    });
+                }
+            }
+        }
+
+        private static BitmapSource LoadFromBytes(byte[] data)
+        {
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(data))
+                {
+                    BitmapImage bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.StreamSource = ms;
+                    bi.EndInit();
+                    bi.Freeze();
+                    return bi;
+                }
+            }
+            catch { return null; }
+        }
+
+        private static BitmapSource LoadFromFile(string path)
+        {
+            try { return LoadFromBytes(File.ReadAllBytes(path)); }
+            catch { return null; }
+        }
+
+        public static BitmapSource BuildDotaLogoBitmap(int size)
+        {
+            try
+            {
+                byte[] icoBytes = EmbeddedAssets.GetBytes("assets/dota.ico");
+                if (icoBytes != null && icoBytes.Length > 22)
+                {
+                    // Extract the best PNG frame directly from the ICO container (lossless alpha cutout!)
+                    int count = BitConverter.ToUInt16(icoBytes, 4);
+                    int bestOff = -1, bestLen = 0, bestSz = -1;
+                    for (int i = 0; i < count; i++)
+                    {
+                        int ent = 6 + i * 16;
+                        int w = icoBytes[ent] == 0 ? 256 : icoBytes[ent];
+                        int len = BitConverter.ToInt32(icoBytes, ent + 8);
+                        int off = BitConverter.ToInt32(icoBytes, ent + 12);
+                        if (off > 0 && len > 8 && off + len <= icoBytes.Length)
+                        {
+                            // Prefer PNG signature 89 50 4E 47
+                            if (icoBytes[off] == 0x89 && icoBytes[off + 1] == 0x50)
+                            {
+                                if (w >= size && (bestSz < size || w < bestSz))
+                                {
+                                    bestSz = w; bestOff = off; bestLen = len;
+                                }
+                                else if (bestOff < 0 || (bestSz < size && w > bestSz))
+                                {
+                                    bestSz = w; bestOff = off; bestLen = len;
+                                }
+                            }
+                        }
+                    }
+                    if (bestOff > 0)
+                    {
+                        byte[] png = new byte[bestLen];
+                        Buffer.BlockCopy(icoBytes, bestOff, png, 0, bestLen);
+                        return LoadFromBytes(png);
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+    }
+
+    public class SavedState
+    {
+        public List<int> radiant = new List<int>();
+        public List<int> dire = new List<int>();
+        public Dictionary<string, int> radRoles = new Dictionary<string, int>();
+        public Dictionary<string, int> direRoles = new Dictionary<string, int>();
+        public List<int> myPool = new List<int>();
+        public string mySide = "radiant";
+        public string viewSide = "radiant";
+        public bool poolOnly = false;
+    }
+
+    // ===== Floating War-Room Draft Overlay (always-on-top, draggable, never steals focus from Dota 2!) =====
+    public class MiniOverlayWindow : Window
+    {
+        private StackPanel body;
+        private TextBlock statusTb;
+        private ImageCache imgCache;
+        private DraftEngine engine;
+        private Action onCloseRequest;
+
+        public MiniOverlayWindow(DraftEngine eng, ImageCache ic, Action onClose)
+        {
+            engine = eng;
+            imgCache = ic;
+            onCloseRequest = onClose;
+
+            Title = "kiruyhadraft mini";
+            Width = 680;
+            SizeToContent = SizeToContent.Height;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Theme.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            ResizeMode = ResizeMode.NoResize;
+            Left = Math.Max(20, (SystemParameters.WorkArea.Width - Width) / 2.0);
+            Top = 76;
+
+            Border outer = new Border
+            {
+                Background = Theme.B("#EC15181D"),
+                BorderBrush = Theme.BorderStrong,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14, 11, 14, 13)
+            };
+            outer.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { DragMove(); } catch { }
+                }
+            };
+
+            StackPanel sp = new StackPanel();
+            DockPanel hd = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            Border closeBtn = new Border
+            {
+                Width = 26,
+                Height = 22,
+                CornerRadius = new CornerRadius(5),
+                Background = Theme.Transparent,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, -2, -4, -2),
+                ToolTip = "Закрыть оверлей"
+            };
+            TextBlock closeX = new TextBlock
+            {
+                Text = "×",
+                FontSize = 15,
+                Foreground = Theme.Text2,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0)
+            };
+            closeBtn.Child = closeX;
+            closeBtn.MouseEnter += delegate { closeBtn.Background = Theme.Surface3; closeX.Foreground = Theme.Text1; };
+            closeBtn.MouseLeave += delegate { closeBtn.Background = Theme.Transparent; closeX.Foreground = Theme.Text2; };
+            closeBtn.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (onCloseRequest != null)
+                    Dispatcher.BeginInvoke((Action)delegate { onCloseRequest(); });
+            };
+            DockPanel.SetDock(closeBtn, Dock.Right);
+            hd.Children.Add(closeBtn);
+
+            StackPanel left = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            BitmapSource logo = ImageCache.BuildDotaLogoBitmap(32);
+            if (logo != null)
+            {
+                System.Windows.Controls.Image im = new System.Windows.Controls.Image { Source = logo, Width = 17, Height = 17, Margin = new Thickness(0, 0, 7, 0) };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
+                left.Children.Add(im);
+            }
+            StackPanel ovTitleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            ovTitleStack.Children.Add(new TextBlock { Text = "kiruyhadraft", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, LineHeight = 14 });
+            ovTitleStack.Children.Add(new TextBlock { Text = "version " + MainWindow.AppVersion, FontSize = 8.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, Margin = new Thickness(0, 0, 0, 0) });
+            left.Children.Add(ovTitleStack);
+            statusTb = new TextBlock { Text = "", FontSize = 10.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(statusTb);
+            hd.Children.Add(left);
+            sp.Children.Add(hd);
+
+            body = new StackPanel();
+            sp.Children.Add(body);
+            outer.Child = sp;
+            Content = outer;
+        }
+
+        public void UpdateStatus(string text, bool scanning)
+        {
+            statusTb.Text = text;
+            statusTb.Foreground = scanning ? Theme.Radiant : Theme.Text3;
+        }
+
+        private class CounterDisplayRow
+        {
+            public CounterEntry Entry;
+            public bool IsMine;
+        }
+
+        private Border BuildOverlaySectionHeader(string text, SolidColorBrush color, string rightText)
+        {
+            Border wrap = new Border
+            {
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 7, 0, 0),
+                Margin = new Thickness(0, 8, 0, 6)
+            };
+            DockPanel dp = new DockPanel();
+            if (!string.IsNullOrEmpty(rightText))
+            {
+                TextBlock rt = new TextBlock
+                {
+                    Text = rightText,
+                    FontSize = 9.5,
+                    FontFamily = Theme.Sans,
+                    Foreground = Theme.Text3,
+                    HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+                };
+                DockPanel.SetDock(rt, Dock.Right);
+                dp.Children.Add(rt);
+            }
+            dp.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontSize = 9.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = color
+            });
+            wrap.Child = dp;
+            return wrap;
+        }
+
+        private Border MakeOverlayMiniHero(HeroData h)
+        {
+            Border b = new Border
+            {
+                Width = 28,
+                Height = 17,
+                CornerRadius = new CornerRadius(3),
+                ClipToBounds = true,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                Background = Theme.Bg,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            if (h != null)
+            {
+                string hk;
+                BitmapSource hbs = imgCache.GetHeroImage(h, out hk);
+                if (hbs != null)
+                {
+                    System.Windows.Controls.Image im = new System.Windows.Controls.Image { Source = hbs, Stretch = Stretch.UniformToFill };
+                    RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.Linear);
+                    b.Child = im;
+                }
+            }
+            return b;
+        }
+
+        private StackPanel BuildTeamDraftBlock(string label, SolidColorBrush sideColor, SolidColorBrush sideBorder, SolidColorBrush sideDim, List<HeroData> heroes, PositionInfo posInfo, bool isMine, bool alignRight)
+        {
+            StackPanel block = new StackPanel();
+            DockPanel head = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            TextBlock cnt = new TextBlock { Text = heroes.Count + "/5", FontFamily = Theme.Mono, FontSize = 9.5, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(cnt, alignRight ? Dock.Left : Dock.Right);
+            head.Children.Add(cnt);
+
+            StackPanel titleSp = new StackPanel
+            {
+                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                HorizontalAlignment = alignRight ? System.Windows.HorizontalAlignment.Right : System.Windows.HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            if (!alignRight)
+            {
+                titleSp.Children.Add(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(2), Background = sideColor, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+                titleSp.Children.Add(new TextBlock { Text = label, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, VerticalAlignment = VerticalAlignment.Center });
+                if (isMine)
+                {
+                    Border mb = new Border { Background = sideDim, BorderBrush = sideBorder, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(3), Padding = new Thickness(4, 0, 4, 0), Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    mb.Child = new TextBlock { Text = "Моя", FontSize = 9, FontWeight = FontWeights.Medium, Foreground = sideColor };
+                    titleSp.Children.Add(mb);
+                }
+            }
+            else
+            {
+                if (isMine)
+                {
+                    Border mb = new Border { Background = sideDim, BorderBrush = sideBorder, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(3), Padding = new Thickness(4, 0, 4, 0), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+                    mb.Child = new TextBlock { Text = "Моя", FontSize = 9, FontWeight = FontWeights.Medium, Foreground = sideColor };
+                    titleSp.Children.Add(mb);
+                }
+                titleSp.Children.Add(new TextBlock { Text = label, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, VerticalAlignment = VerticalAlignment.Center });
+                titleSp.Children.Add(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(2), Background = sideColor, Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+            }
+            head.Children.Add(titleSp);
+            block.Children.Add(head);
+
+            Grid slots = new Grid();
+            for (int i = 0; i < 5; i++) slots.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            for (int i = 0; i < 5; i++)
+            {
+                Border slot = new Border
+                {
+                    Height = 36,
+                    Margin = new Thickness(i == 0 ? 0 : 4, 0, 0, 0),
+                    CornerRadius = new CornerRadius(4),
+                    BorderThickness = new Thickness(1),
+                    ClipToBounds = true
+                };
+                if (i < heroes.Count)
+                {
+                    HeroData h = heroes[i];
+                    int pos = i < posInfo.Assignment.Count ? posInfo.Assignment[i] : 0;
+                    bool verified = i < posInfo.Sources.Count && posInfo.Sources[i] == "verified";
+                    slot.Background = Theme.Surface2;
+                    slot.BorderBrush = sideBorder;
+
+                    Grid sg = new Grid();
+                    string hk;
+                    BitmapSource hbs = imgCache.GetHeroImage(h, out hk);
+                    if (hbs != null)
+                    {
+                        System.Windows.Controls.Image him = new System.Windows.Controls.Image { Source = hbs, Stretch = Stretch.UniformToFill };
+                        RenderOptions.SetBitmapScalingMode(him, BitmapScalingMode.Linear);
+                        sg.Children.Add(him);
+                    }
+                    Border scrim = new Border
+                    {
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Padding = new Thickness(1, 5, 1, 1),
+                        Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90)
+                    };
+                    scrim.Child = new TextBlock { Text = h.name, FontSize = 7.5, Foreground = Theme.Text1, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                    sg.Children.Add(scrim);
+
+                    if (pos >= 1 && pos <= 5)
+                    {
+                        Border rb = new Border
+                        {
+                            MinWidth = 13,
+                            Height = 13,
+                            Padding = new Thickness(2, 0, 2, 0),
+                            CornerRadius = new CornerRadius(3),
+                            Background = Theme.B("#DE0E1013"),
+                            BorderBrush = verified ? Theme.AccentBorder : Theme.Border,
+                            BorderThickness = new Thickness(1),
+                            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+                            VerticalAlignment = VerticalAlignment.Top,
+                            Margin = new Thickness(2, 2, 0, 0)
+                        };
+                        rb.Child = new TextBlock { Text = pos.ToString(), FontSize = 8, FontFamily = Theme.Mono, Foreground = verified ? Theme.Accent : Theme.Text2, HorizontalAlignment = System.Windows.HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                        sg.Children.Add(rb);
+                    }
+                    slot.Child = sg;
+                }
+                else
+                {
+                    slot.Background = Theme.B("#AA0E1013");
+                    slot.BorderBrush = Theme.Border;
+                    slot.Child = new TextBlock { Text = "–", FontSize = 10, Foreground = Theme.Text3, HorizontalAlignment = System.Windows.HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                }
+                Grid.SetColumn(slot, i);
+                slots.Children.Add(slot);
+            }
+            block.Children.Add(slots);
+            return block;
+        }
+
+        private Border BuildStrengthWeaknessCard(string title, SolidColorBrush sideColor, TeamAnalysis ta)
+        {
+            Border card = new Border
+            {
+                Background = Theme.B("#B80E1013"),
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(9, 7, 9, 8)
+            };
+            StackPanel sp = new StackPanel();
+
+            StackPanel hd = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 5) };
+            hd.Children.Add(new Border { Width = 6, Height = 6, CornerRadius = new CornerRadius(2), Background = sideColor, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+            hd.Children.Add(new TextBlock { Text = title, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1 });
+            sp.Children.Add(hd);
+
+            if (ta.Count == 0)
+            {
+                sp.Children.Add(new TextBlock { Text = "Нет героев.", FontSize = 9.5, Foreground = Theme.Text3 });
+                card.Child = sp;
+                return card;
+            }
+
+            Func<string, int> lRank = l => l == "high" ? 0 : (l == "mid" ? 1 : 2);
+            List<InsightItem> topS = ta.Strengths.OrderBy(x => lRank(x.Level)).Take(2).ToList();
+            List<InsightItem> topW = ta.Weaknesses.OrderBy(x => lRank(x.Level)).Take(2).ToList();
+
+            Grid swGrid = new Grid();
+            swGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            swGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            swGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            StackPanel sCol = new StackPanel();
+            sCol.Children.Add(new TextBlock { Text = "Сильные", FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Theme.Radiant, Margin = new Thickness(0, 0, 0, 3) });
+            if (topS.Count == 0)
+                sCol.Children.Add(new TextBlock { Text = "Мало данных", FontSize = 9.5, Foreground = Theme.Text3 });
+            else
+                foreach (InsightItem it in topS)
+                {
+                    StackPanel rp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
+                    rp.Children.Add(new Ellipse { Width = 4.5, Height = 4.5, Fill = Theme.Radiant, Margin = new Thickness(0, 4, 5, 0), VerticalAlignment = VerticalAlignment.Top });
+                    rp.Children.Add(new TextBlock { Text = it.Title, FontSize = 9.5, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 128 });
+                    sCol.Children.Add(rp);
+                }
+            Grid.SetColumn(sCol, 0);
+            swGrid.Children.Add(sCol);
+
+            StackPanel wCol = new StackPanel();
+            wCol.Children.Add(new TextBlock { Text = "Слабые", FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Theme.Dire, Margin = new Thickness(0, 0, 0, 3) });
+            if (topW.Count == 0)
+                wCol.Children.Add(new TextBlock { Text = "Без пробелов", FontSize = 9.5, Foreground = Theme.Text3 });
+            else
+                foreach (InsightItem it in topW)
+                {
+                    StackPanel rp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
+                    rp.Children.Add(new Ellipse { Width = 4.5, Height = 4.5, Fill = Theme.Dire, Margin = new Thickness(0, 4, 5, 0), VerticalAlignment = VerticalAlignment.Top });
+                    rp.Children.Add(new TextBlock { Text = it.Title, FontSize = 9.5, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 128 });
+                    wCol.Children.Add(rp);
+                }
+            Grid.SetColumn(wCol, 2);
+            swGrid.Children.Add(wCol);
+
+            sp.Children.Add(swGrid);
+            card.Child = sp;
+            return card;
+        }
+
+        public void UpdateContent(MatchupAnalysis mu, List<HeroData> radHeroes, List<HeroData> direHeroes, LastPickAdvice lp, RecommendationSet recs, string targetSide, bool isLastPick, bool poolFiltered, string hotkeyLabel)
+        {
+            body.Children.Clear();
+            bool hasRad = mu.Radiant.Count > 0;
+            bool hasDire = mu.Dire.Count > 0;
+            bool anyHero = hasRad || hasDire;
+            bool bothTeams = hasRad && hasDire;
+
+            TeamAnalysis own = targetSide == "radiant" ? mu.Radiant : mu.Dire;
+            string sideName = targetSide == "radiant" ? "Свет" : "Тьма";
+
+            // 1. Both Teams Draft Arena + Center Win-Prob & Verdict
+            Grid arena = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            arena.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            arena.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(168) });
+            arena.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            StackPanel radBlock = BuildTeamDraftBlock("Свет", Theme.Radiant, Theme.RadiantBorder, Theme.RadiantDim, radHeroes, mu.Radiant.PosInfo, targetSide == "radiant", false);
+            Grid.SetColumn(radBlock, 0);
+            arena.Children.Add(radBlock);
+
+            Border vc = new Border
+            {
+                Background = Theme.B("#CC0E1013"),
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(9, 6, 9, 6),
+                Margin = new Thickness(10, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+            StackPanel vcSp = new StackPanel();
+            Grid probRow = new Grid { Margin = new Thickness(0, 0, 0, 3) };
+            probRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            probRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            probRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            probRow.Children.Add(new TextBlock { Text = string.Format("{0:0.0}%", mu.RadWinProb), FontFamily = Theme.Mono, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Radiant });
+            TextBlock dp = new TextBlock { Text = string.Format("{0:0.0}%", mu.DireWinProb), FontFamily = Theme.Mono, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Dire };
+            Grid.SetColumn(dp, 2);
+            probRow.Children.Add(dp);
+            vcSp.Children.Add(probRow);
+
+            double barW = 128.0;
+            Grid bar = new Grid { Height = 5, Margin = new Thickness(0, 0, 0, 4) };
+            bar.Children.Add(new Border { Background = Theme.Dire, CornerRadius = new CornerRadius(2.5) });
+            bar.Children.Add(new Border { Background = Theme.Radiant, CornerRadius = new CornerRadius(2.5, 0, 0, 2.5), HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Width = Math.Max(0, Math.Min(barW, barW * (mu.RadWinProb / 100.0))) });
+            bar.Children.Add(new Border { Width = 1.5, Background = Theme.Bg, HorizontalAlignment = System.Windows.HorizontalAlignment.Center });
+            vcSp.Children.Add(bar);
+
+            SolidColorBrush vBrush = mu.Edge >= 4.5 ? Theme.Radiant : (mu.Edge <= -4.5 ? Theme.Dire : Theme.Text2);
+            string vTxt;
+            if (!anyHero) vTxt = "Нажмите " + hotkeyLabel;
+            else if (!bothTeams) vTxt = "Неполный драфт";
+            else if (mu.Edge >= 4.5) vTxt = "Перевес Света";
+            else if (mu.Edge >= 1.6) vTxt = "Чуть лучше Свет";
+            else if (mu.Edge <= -4.5) vTxt = "Перевес Тьмы";
+            else if (mu.Edge <= -1.6) vTxt = "Чуть лучше Тьма";
+            else vTxt = "Равный драфт";
+            vcSp.Children.Add(new TextBlock { Text = vTxt, FontSize = 9.5, Foreground = vBrush, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+            vc.Child = vcSp;
+            Grid.SetColumn(vc, 1);
+            arena.Children.Add(vc);
+
+            StackPanel direBlock = BuildTeamDraftBlock("Тьма", Theme.Dire, Theme.DireBorder, Theme.DireDim, direHeroes, mu.Dire.PosInfo, targetSide == "dire", true);
+            Grid.SetColumn(direBlock, 2);
+            arena.Children.Add(direBlock);
+
+            body.Children.Add(arena);
+
+            if (!anyHero)
+            {
+                body.Children.Add(new TextBlock
+                {
+                    Text = "Нажмите " + hotkeyLabel + " во время пиков в Dota 2 — оверлей автоматически покажет оба драфта, контрпики, ластпик и сильные/слабые стороны.",
+                    FontSize = 11,
+                    Foreground = Theme.Text3,
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = TextAlignment.Center,
+                    Margin = new Thickness(10, 6, 10, 4)
+                });
+                return;
+            }
+
+            // 2. Compact timing peaks bar (single slim row)
+            if (bothTeams)
+            {
+                Grid tGrid = new Grid { Margin = new Thickness(0, 0, 0, 2) };
+                tGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                tGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                tGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                tGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                tGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                string[] tLbls = new string[] { "0–20 мин", "20–35 мин", "35+ мин" };
+                double[] rVals = new double[] { mu.Radiant.EarlyTiming, mu.Radiant.MidTiming, mu.Radiant.LateTiming };
+                double[] dVals = new double[] { mu.Dire.EarlyTiming, mu.Dire.MidTiming, mu.Dire.LateTiming };
+
+                for (int i = 0; i < 3; i++)
+                {
+                    double diff = rVals[i] - dVals[i];
+                    SolidColorBrush rCol = diff >= 4 ? Theme.Radiant : Theme.Text2;
+                    SolidColorBrush dCol = diff <= -4 ? Theme.Dire : Theme.Text2;
+                    SolidColorBrush lineCol = diff >= 4 ? Theme.Radiant : (diff <= -4 ? Theme.Dire : Theme.Border);
+
+                    Border tb = new Border
+                    {
+                        Background = Theme.B("#B80E1013"),
+                        BorderBrush = Theme.Border,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(8, 4, 8, 3)
+                    };
+                    StackPanel tsp = new StackPanel();
+                    DockPanel td = new DockPanel();
+                    TextBlock nums = new TextBlock { FontFamily = Theme.Mono, FontSize = 10.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+                    nums.Inlines.Add(new System.Windows.Documents.Run(rVals[i].ToString("0")) { Foreground = rCol });
+                    nums.Inlines.Add(new System.Windows.Documents.Run(" / ") { Foreground = Theme.Text3 });
+                    nums.Inlines.Add(new System.Windows.Documents.Run(dVals[i].ToString("0")) { Foreground = dCol });
+                    DockPanel.SetDock(nums, Dock.Right);
+                    td.Children.Add(nums);
+                    td.Children.Add(new TextBlock { Text = tLbls[i], FontSize = 9.5, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center });
+                    tsp.Children.Add(td);
+                    tsp.Children.Add(new Border { Height = 2, CornerRadius = new CornerRadius(1), Background = lineCol, Margin = new Thickness(0, 3, 0, 0) });
+                    tb.Child = tsp;
+                    Grid.SetColumn(tb, i * 2);
+                    tGrid.Children.Add(tb);
+                }
+                body.Children.Add(tGrid);
+            }
+
+            // 3. Proposed Last-Picks / Draft Recommendations (3 cards side-by-side)
+            List<HeroRecommendation> heroPicks = null;
+            string pickHeader = null;
+            SolidColorBrush pickColor = Theme.Accent;
+            if (isLastPick && lp != null && lp.Top.Count > 0)
+            {
+                heroPicks = lp.Top;
+                pickHeader = "ЛАСТПИК • " + lp.RoleMeta.Label.ToUpperInvariant() + (poolFiltered ? " • ПУЛ" : "");
+                pickColor = Theme.Accent;
+            }
+            else if (own.Count < 5 && recs != null && recs.Good.Count > 0)
+            {
+                heroPicks = recs.Good.Take(3).ToList();
+                pickHeader = "РЕКОМЕНДАЦИИ • " + sideName.ToUpperInvariant() + (poolFiltered ? " • ПУЛ" : "");
+                pickColor = targetSide == "radiant" ? Theme.Radiant : Theme.Dire;
+            }
+
+            if (heroPicks != null && heroPicks.Count > 0)
+            {
+                body.Children.Add(BuildOverlaySectionHeader(pickHeader, pickColor, "для " + (targetSide == "radiant" ? "Света" : "Тьмы")));
+                Grid pGrid = new Grid();
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                for (int i = 0; i < heroPicks.Count && i < 3; i++)
+                {
+                    HeroRecommendation r = heroPicks[i];
+                    bool primary = isLastPick && i == 0;
+                    Border card = new Border
+                    {
+                        Background = primary ? Theme.B("#DD1C2027") : Theme.B("#CC0E1013"),
+                        BorderBrush = primary ? Theme.AccentBorder : Theme.Border,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(7),
+                        Padding = new Thickness(7, 6, 7, 6)
+                    };
+                    StackPanel csp = new StackPanel();
+                    DockPanel topR = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                    SolidColorBrush scBrush = r.Score >= 0 ? Theme.Radiant : Theme.Dire;
+                    TextBlock sc = new TextBlock { Text = (r.Score > 0 ? "+" : "") + r.Score.ToString("0.0"), FontFamily = Theme.Mono, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = scBrush, VerticalAlignment = VerticalAlignment.Top };
+                    DockPanel.SetDock(sc, Dock.Right);
+                    topR.Children.Add(sc);
+
+                    Border ib = new Border { Width = 44, Height = 26, CornerRadius = new CornerRadius(4), ClipToBounds = true, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
+                    string hk;
+                    BitmapSource hbs = imgCache.GetHeroImage(r.Hero, out hk);
+                    if (hbs != null)
+                    {
+                        System.Windows.Controls.Image him = new System.Windows.Controls.Image { Source = hbs, Stretch = Stretch.UniformToFill };
+                        RenderOptions.SetBitmapScalingMode(him, BitmapScalingMode.Linear);
+                        ib.Child = him;
+                    }
+                    DockPanel.SetDock(ib, Dock.Left);
+                    topR.Children.Add(ib);
+
+                    StackPanel nameSp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    nameSp.Children.Add(new TextBlock { Text = (i + 1) + ". " + r.Hero.name, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, TextTrimming = TextTrimming.CharacterEllipsis });
+                    int showPos = r.Profile.pos.FirstOrDefault(p => own.PosInfo.Missing.Contains(p));
+                    if (showPos < 1 && r.Profile.pos.Count > 0) showPos = r.Profile.pos[0];
+                    string metaTxt = !isLastPick && showPos >= 1 ? engine.GetPosLabel(showPos) : string.Format("WR {0:0.0}%", r.Wr);
+                    nameSp.Children.Add(new TextBlock { Text = metaTxt, FontSize = 9, Foreground = Theme.Text3 });
+                    topR.Children.Add(nameSp);
+                    csp.Children.Add(topR);
+
+                    string reasonTxt = r.GoodReasons.Count > 0
+                        ? r.GoodReasons[0].Text
+                        : (isLastPick && lp != null ? ("Хорошая посадка на роль " + lp.RoleMeta.Label.ToLowerInvariant()) : "Нейтральная посадка в драфт");
+                    csp.Children.Add(new TextBlock { Text = reasonTxt, FontSize = 9.5, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxHeight = 28, TextTrimming = TextTrimming.CharacterEllipsis });
+                    card.Child = csp;
+                    Grid.SetColumn(card, i * 2);
+                    pGrid.Children.Add(card);
+                }
+                body.Children.Add(pGrid);
+            }
+
+            // 4. Active Counterpicks (2-column grid, up to 4 strongest)
+            if (bothTeams)
+            {
+                List<CounterDisplayRow> allCounters = new List<CounterDisplayRow>();
+                bool mineRad = targetSide == "radiant";
+                foreach (CounterEntry c in mu.RadCounters) allCounters.Add(new CounterDisplayRow { Entry = c, IsMine = mineRad });
+                foreach (CounterEntry c in mu.DireCounters) allCounters.Add(new CounterDisplayRow { Entry = c, IsMine = !mineRad });
+                List<CounterDisplayRow> topCounters = allCounters.OrderByDescending(x => x.Entry.w).Take(4).ToList();
+
+                body.Children.Add(BuildOverlaySectionHeader("КОНТРПИКИ", Theme.Text2, allCounters.Count.ToString()));
+                if (topCounters.Count == 0)
+                {
+                    body.Children.Add(new TextBlock { Text = "Явных контрпиков в текущем драфте пока нет.", FontSize = 10, Foreground = Theme.Text3, Margin = new Thickness(2, 0, 0, 2) });
+                }
+                else
+                {
+                    Grid cGrid = new Grid();
+                    cGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    cGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+                    cGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    int rows = (topCounters.Count + 1) / 2;
+                    for (int r = 0; r < rows; r++) cGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                    for (int i = 0; i < topCounters.Count; i++)
+                    {
+                        CounterDisplayRow cr = topCounters[i];
+                        CounterEntry ce = cr.Entry;
+                        HeroData fH, tH;
+                        engine.HeroByName.TryGetValue(ce.from, out fH);
+                        engine.HeroByName.TryGetValue(ce.to, out tH);
+
+                        Border row = new Border
+                        {
+                            Background = Theme.B("#B80E1013"),
+                            BorderBrush = Theme.Border,
+                            BorderThickness = new Thickness(1),
+                            CornerRadius = new CornerRadius(6),
+                            Padding = new Thickness(7, 5, 7, 5),
+                            Margin = new Thickness(0, 0, 0, (i / 2 < rows - 1) ? 5 : 0)
+                        };
+                        StackPanel rsp = new StackPanel();
+                        StackPanel topR = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                        topR.Children.Add(MakeOverlayMiniHero(fH));
+                        topR.Children.Add(new TextBlock { Text = "→", FontSize = 9.5, Foreground = Theme.Text3, Margin = new Thickness(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center });
+                        topR.Children.Add(MakeOverlayMiniHero(tH));
+                        TextBlock names = new TextBlock { FontSize = 10, FontWeight = FontWeights.Medium, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 225 };
+                        names.Inlines.Add(new System.Windows.Documents.Run(ce.from) { Foreground = cr.IsMine ? Theme.Radiant : Theme.Dire });
+                        names.Inlines.Add(new System.Windows.Documents.Run(" → " + ce.to) { Foreground = Theme.Text1 });
+                        topR.Children.Add(names);
+                        rsp.Children.Add(topR);
+                        rsp.Children.Add(new TextBlock { Text = ce.reason, FontSize = 9.2, Foreground = Theme.Text3, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) });
+                        row.Child = rsp;
+                        Grid.SetRow(row, i / 2);
+                        Grid.SetColumn(row, (i % 2) * 2);
+                        if (topCounters.Count == 1) Grid.SetColumnSpan(row, 3);
+                        cGrid.Children.Add(row);
+                    }
+                    body.Children.Add(cGrid);
+                }
+            }
+
+            // 5. Strengths & Weaknesses (both teams side-by-side)
+            body.Children.Add(BuildOverlaySectionHeader("СИЛЬНЫЕ И СЛАБЫЕ СТОРОНЫ", Theme.Text2, ""));
+            Grid swTeams = new Grid();
+            swTeams.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            swTeams.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            swTeams.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border rSW = BuildStrengthWeaknessCard("Свет", Theme.Radiant, mu.Radiant);
+            Grid.SetColumn(rSW, 0);
+            swTeams.Children.Add(rSW);
+
+            Border dSW = BuildStrengthWeaknessCard("Тьма", Theme.Dire, mu.Dire);
+            Grid.SetColumn(dSW, 2);
+            swTeams.Children.Add(dSW);
+
+            body.Children.Add(swTeams);
+        }
+    }
+
+    public class MainWindow : Window
+    {
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public const string AppVersion = "0.9 beta";
+        private const int ScanDurationSeconds = 130;
+
+        private string baseDir;
+        private string calPath;
+        private string statePath;
+        private CalibrationConfig cal;
+        private DraftEngine engine;
+        private HeroMatcher matcher;
+        private ImageCache imgCache;
+        private GlobalHotkeyPoller hotkeyPoller;
+        private DispatcherTimer scanTimer;
+        private DispatcherTimer toastTimer;
+        private DateTime scanUntilUtc = DateTime.MinValue;
+        private int scanBusy = 0;
+        private string lastScanSig = "";
+        private string lastBoundsLabel = "";
+        private SlotStabilizer stabilizer = new SlotStabilizer();
+        private MiniOverlayWindow overlayWin;
+        private bool listeningHotkey = false;
+        private NotifyIcon tray;
+        private bool forceExit = false;
+
+        // App state
+        private List<int> radiantIds = new List<int>();
+        private List<int> direIds = new List<int>();
+        private Dictionary<int, int> radRoles = new Dictionary<int, int>();
+        private Dictionary<int, int> direRoles = new Dictionary<int, int>();
+        private HashSet<int> myPool = new HashSet<int>();
+        private bool poolOnly = false;
+        private string mySide = "radiant";
+        private bool manualSideLock = false;
+        private int radEmptyRole = 0;
+        private int direEmptyRole = 0;
+        private string activeTarget = "radiant"; // radiant | dire
+        private string activeTab = "overview";   // overview | recommend | strengths | items
+        private string viewSide = "radiant";     // radiant | dire
+        private int roleFilter = 0;              // 0 = all, 1..5
+        private int lastPickRoleOverride = 0;
+        private string lastPickRoleSide = "";
+        private string attrFilter = "all";       // all | str | agi | int | uni
+        private string searchQuery = "";
+
+        // Core UI refs
+        private Border hotkeyBtn;
+        private Ellipse hotkeyDot;
+        private TextBlock hotkeyText;
+        private System.Windows.Controls.Button overlayToggleBtn;
+        private System.Windows.Controls.Button updateBtn;
+        private ReleaseInfo pendingUpdate;
+        private bool updatingNow = false;
+        private System.Windows.Controls.Button myRadBtn;
+        private System.Windows.Controls.Button myDireBtn;
+        private Grid radiantSlotsGrid;
+        private Grid direSlotsGrid;
+        private TextBlock radMetaText;
+        private TextBlock direMetaText;
+        private TextBlock radProbText;
+        private TextBlock direProbText;
+        private Border tugFill;
+        private TextBlock verdictTitle;
+        private TextBlock verdictNote;
+        private Border lastPickContainer;
+        private StackPanel lastPickHost;
+        private System.Windows.Controls.Button targetRadBtn;
+        private System.Windows.Controls.Button targetDireBtn;
+        private System.Windows.Controls.TextBox searchBox;
+        private TextBlock searchPlaceholder;
+        private Dictionary<string, System.Windows.Controls.Button> attrBtns = new Dictionary<string, System.Windows.Controls.Button>();
+        private UniformGrid heroGrid;
+        private ScrollViewer pageScroll;
+        private ScrollViewer gridScroll;
+        private string lastGridSig = "";
+        private string lastRenderedTab = "";
+        private Dictionary<string, System.Windows.Controls.Button> tabBtns = new Dictionary<string, System.Windows.Controls.Button>();
+        private Dictionary<string, Border> tabUnderlines = new Dictionary<string, Border>();
+        private StackPanel sideSwitchWrap;
+        private System.Windows.Controls.Button sideRadBtn;
+        private System.Windows.Controls.Button sideDireBtn;
+        private StackPanel tabContent;
+        private Border toastBorder;
+        private TextBlock toastText;
+
+        private Dictionary<string, List<System.Windows.Controls.Image>> activeImgBindings = new Dictionary<string, List<System.Windows.Controls.Image>>();
+        private Dictionary<string, List<System.Windows.Controls.Image>> heroGridImgBindings = new Dictionary<string, List<System.Windows.Controls.Image>>();
+
+        private void BindHeroImage(System.Windows.Controls.Image img, HeroData h, bool isGrid)
+        {
+            string key;
+            BitmapSource bs = imgCache.GetHeroImage(h, out key);
+            if (bs != null) img.Source = bs;
+            if (!string.IsNullOrEmpty(key))
+            {
+                var map = isGrid ? heroGridImgBindings : activeImgBindings;
+                List<System.Windows.Controls.Image> list;
+                if (!map.TryGetValue(key, out list))
+                {
+                    list = new List<System.Windows.Controls.Image>();
+                    map[key] = list;
+                }
+                list.Add(img);
+            }
+        }
+
+        private void BindItemImage(System.Windows.Controls.Image img, ItemData item)
+        {
+            string key;
+            BitmapSource bs = imgCache.GetItemImage(item, out key);
+            if (bs != null) img.Source = bs;
+            if (!string.IsNullOrEmpty(key))
+            {
+                List<System.Windows.Controls.Image> list;
+                if (!activeImgBindings.TryGetValue(key, out list))
+                {
+                    list = new List<System.Windows.Controls.Image>();
+                    activeImgBindings[key] = list;
+                }
+                list.Add(img);
+            }
+        }
+
+        private void ApplyLoadedImage(string key, BitmapSource bmp)
+        {
+            List<System.Windows.Controls.Image> list;
+            if (heroGridImgBindings.TryGetValue(key, out list))
+            {
+                foreach (var im in list) im.Source = bmp;
+            }
+            if (activeImgBindings.TryGetValue(key, out list))
+            {
+                foreach (var im in list) im.Source = bmp;
+            }
+        }
+
+        public MainWindow(string dir)
+        {
+            baseDir = dir;
+            string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "kiruyhadraft");
+            try { if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir); } catch { }
+            calPath = CalibrationConfig.GetConfigPath(baseDir);
+            statePath = System.IO.Path.Combine(appDir, "state.json");
+            cal = CalibrationConfig.Load(calPath, System.IO.Path.Combine(baseDir, "calibration.json"));
+
+            engine = new DraftEngine(baseDir);
+            engine.MatchupCacheUpdated += delegate
+            {
+                Dispatcher.BeginInvoke((Action)delegate { RefreshAnalysisAndArena(); });
+            };
+
+            matcher = new HeroMatcher();
+            matcher.LoadTemplates(engine.Heroes, System.IO.Path.Combine(baseDir, "templates"));
+
+            imgCache = new ImageCache(Dispatcher);
+            imgCache.ImageLoaded += ApplyLoadedImage;
+
+            LoadState();
+            ConfigureWindow();
+            BuildStyles();
+            BuildLayout();
+            InitTrayAndTimers();
+
+            RenderAll();
+            SyncDraftMatchups();
+            CheckForAppUpdates(false);
+        }
+
+        private void ConfigureWindow()
+        {
+            Title = "kiruyhadraft";
+            Width = 1420;
+            Height = 880;
+            MinWidth = 980;
+            MinHeight = 640;
+            Background = Theme.Bg;
+            Foreground = Theme.Text1;
+            FontFamily = Theme.Sans;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+
+            BitmapSource iconBmp = ImageCache.BuildDotaLogoBitmap(64);
+            if (iconBmp != null) Icon = iconBmp;
+
+            SourceInitialized += delegate
+            {
+                try
+                {
+                    IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                    int dark = 1;
+                    DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
+                    DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
+                }
+                catch { }
+            };
+
+            PreviewKeyDown += OnWindowPreviewKeyDown;
+            Closing += delegate
+            {
+                Cleanup();
+            };
+            Closed += delegate
+            {
+                Environment.Exit(0);
+            };
+        }
+
+        private void BuildStyles()
+        {
+            string sbXaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>" +
+                "<Setter Property='Width' Value='7'/>" +
+                "<Setter Property='MinWidth' Value='7'/>" +
+                "<Setter Property='Background' Value='Transparent'/>" +
+                "<Setter Property='Template'><Setter.Value>" +
+                "<ControlTemplate TargetType='ScrollBar'>" +
+                "<Grid Background='Transparent'>" +
+                "<Track x:Name='PART_Track' IsDirectionReversed='True'>" +
+                "<Track.Thumb><Thumb>" +
+                "<Thumb.Template><ControlTemplate TargetType='Thumb'>" +
+                "<Border Background='#242933' CornerRadius='3' Margin='1,0'/>" +
+                "</ControlTemplate></Thumb.Template>" +
+                "</Thumb></Track.Thumb>" +
+                "</Track></Grid></ControlTemplate></Setter.Value></Setter></Style>";
+            Style sbStyle = (Style)System.Windows.Markup.XamlReader.Parse(sbXaml);
+            Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), sbStyle);
+        }
+
+        private void InitTrayAndTimers()
+        {
+            scanTimer = new DispatcherTimer();
+            scanTimer.Interval = TimeSpan.FromMilliseconds(2000);
+            scanTimer.Tick += delegate
+            {
+                if (hotkeyBtn != null && !string.IsNullOrEmpty(lastBoundsLabel))
+            {
+                hotkeyBtn.ToolTip = "Нажмите, чтобы изменить клавишу • " + lastBoundsLabel;
+            }
+            if (overlayWin != null)
+            {
+                int rLeft = GetRemainingSeconds();
+                overlayWin.UpdateStatus(rLeft > 0 ? string.Format("{0}:{1:D2}", rLeft / 60, rLeft % 60) : cal.HotkeyLabel, rLeft > 0);
+            }
+            int rem = GetRemainingSeconds();
+                UpdateHotkeyButtonUI();
+                if (rem <= 0)
+                {
+                    scanTimer.Stop();
+                    if (tray != null) tray.Text = "kiruyhadraft";
+                    ShowToast("Сканирование завершено");
+                    return;
+                }
+                TriggerScanAsync();
+            };
+
+            // Update countdown every second cleanly while scanning
+            DispatcherTimer uiTick = new DispatcherTimer();
+            uiTick.Interval = TimeSpan.FromSeconds(1);
+            uiTick.Tick += delegate
+            {
+                if (GetRemainingSeconds() > 0 || scanTimer.IsEnabled)
+                    UpdateHotkeyButtonUI();
+            };
+            uiTick.Start();
+
+            toastTimer = new DispatcherTimer();
+            toastTimer.Interval = TimeSpan.FromMilliseconds(2400);
+            toastTimer.Tick += delegate
+            {
+                toastTimer.Stop();
+                if (toastBorder != null) toastBorder.Visibility = Visibility.Collapsed;
+            };
+
+            hotkeyPoller = new GlobalHotkeyPoller();
+            hotkeyPoller.SetHotkey(cal.HotkeyMods, cal.HotkeyVk);
+            hotkeyPoller.HotkeyPressed += delegate
+            {
+                Dispatcher.BeginInvoke((Action)delegate { StartTimedScan(); });
+            };
+
+            tray = new NotifyIcon();
+            try
+            {
+                using (Stream s = EmbeddedAssets.OpenStream("assets/dota.ico"))
+                {
+                    if (s != null) tray.Icon = new Icon(s);
+                    else tray.Icon = SystemIcons.Application;
+                }
+            }
+            catch { tray.Icon = SystemIcons.Application; }
+            tray.Text = "kiruyhadraft";
+            tray.Visible = true;
+            System.Windows.Forms.ContextMenu cm = new System.Windows.Forms.ContextMenu();
+            cm.MenuItems.Add("Открыть kiruyhadraft", delegate
+            {
+                Dispatcher.BeginInvoke((Action)delegate { Show(); WindowState = WindowState.Normal; Activate(); });
+            });
+            cm.MenuItems.Add("Запустить скан на 2 мин 10 сек", delegate
+            {
+                Dispatcher.BeginInvoke((Action)delegate { StartTimedScan(); });
+            });
+            cm.MenuItems.Add("Проверить обновления", delegate
+            {
+                Dispatcher.BeginInvoke((Action)delegate { CheckForAppUpdates(true); });
+            });
+            cm.MenuItems.Add("Выход", delegate
+            {
+                forceExit = true;
+                Dispatcher.BeginInvoke((Action)delegate { Close(); });
+            });
+            tray.ContextMenu = cm;
+            tray.DoubleClick += delegate
+            {
+                Dispatcher.BeginInvoke((Action)delegate { Show(); WindowState = WindowState.Normal; Activate(); });
+            };
+        }
+
+        private void Cleanup()
+        {
+            try { if (overlayWin != null) { overlayWin.Close(); overlayWin = null; } } catch { }
+            try { if (scanTimer != null) scanTimer.Stop(); } catch { }
+            try { if (hotkeyPoller != null) hotkeyPoller.Dispose(); } catch { }
+            try { if (tray != null) { tray.Visible = false; tray.Dispose(); } } catch { }
+            if (!forceExit) { /* allow full exit on window close */ }
+        }
+
+        private void CheckForAppUpdates(bool manual)
+        {
+            if (updatingNow) return;
+            AppUpdater.CheckForUpdatesAsync(AppVersion, delegate(ReleaseInfo info, string err)
+            {
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    if (info != null)
+                    {
+                        pendingUpdate = info;
+                        if (updateBtn != null)
+                        {
+                            updateBtn.Content = "Обновить → " + info.TagName;
+                            string tip = "Доступна новая версия " + info.TagName + " (клик — скачать и перезапустить)";
+                            if (!string.IsNullOrEmpty(info.Notes)) tip += "\n\n" + info.Notes;
+                            updateBtn.ToolTip = tip;
+                            updateBtn.Visibility = Visibility.Visible;
+                        }
+                        ShowToast("Доступно обновление: " + info.TagName);
+                    }
+                    else if (manual)
+                    {
+                        if (!string.IsNullOrEmpty(err)) ShowToast("Не удалось проверить обновления");
+                        else ShowToast("У вас последняя версия (" + AppVersion + ")");
+                    }
+                });
+            });
+        }
+
+        private void ApplyPendingUpdate()
+        {
+            if (pendingUpdate == null || updatingNow) return;
+            updatingNow = true;
+            if (updateBtn != null)
+            {
+                updateBtn.IsEnabled = false;
+                updateBtn.Content = "Загрузка...";
+            }
+            ShowToast("Скачивание " + pendingUpdate.TagName + "...");
+            AppUpdater.DownloadAndApplyAsync(
+                pendingUpdate,
+                delegate(string err)
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        updatingNow = false;
+                        if (updateBtn != null)
+                        {
+                            updateBtn.IsEnabled = true;
+                            updateBtn.Content = "Обновить → " + pendingUpdate.TagName;
+                        }
+                        ShowToast("Ошибка обновления: " + err);
+                    });
+                },
+                delegate
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        forceExit = true;
+                        Cleanup();
+                        Environment.Exit(0);
+                    });
+                });
+        }
+
+        private void ToggleOverlay()
+        {
+            if (overlayWin == null)
+            {
+                overlayWin = new MiniOverlayWindow(engine, imgCache, delegate { ToggleOverlay(); });
+                overlayWin.Show();
+                overlayToggleBtn.Background = Theme.AccentDim;
+                overlayToggleBtn.BorderBrush = Theme.Accent;
+                overlayToggleBtn.Foreground = Theme.Accent;
+                RefreshOverlay();
+                ShowToast("Оверлей включён (можно перетаскивать мышкой)");
+            }
+            else
+            {
+                try { overlayWin.Close(); } catch { }
+                overlayWin = null;
+                overlayToggleBtn.Background = Theme.Transparent;
+                overlayToggleBtn.BorderBrush = Theme.Border;
+                overlayToggleBtn.Foreground = Theme.Text2;
+            }
+        }
+
+        private void RefreshOverlay()
+        {
+            if (overlayWin == null) return;
+            int rem = GetRemainingSeconds();
+            overlayWin.UpdateStatus(rem > 0 ? string.Format("{0}:{1:D2}", rem / 60, rem % 60) : cal.HotkeyLabel, rem > 0);
+            List<HeroData> rad = GetTeamHeroes("radiant");
+            List<HeroData> dire = GetTeamHeroes("dire");
+            MatchupAnalysis mu = engine.AnalyzeMatchup(rad, dire, radRoles, direRoles);
+
+            int rc = radiantIds.Count, dc = direIds.Count;
+            bool isLp = (rc == 4 && dc == 4) || (rc == 4 && dc == 5) || (rc == 5 && dc == 4);
+            string side = (rc == 4 && dc == 5) ? "radiant" : (rc == 5 && dc == 4 ? "dire" : mySide);
+            string opp = side == "radiant" ? "dire" : "radiant";
+            List<HeroData> ally = GetTeamHeroes(side);
+            List<HeroData> enemy = GetTeamHeroes(opp);
+            Dictionary<int, int> aRoles = side == "radiant" ? radRoles : direRoles;
+            bool usePool = poolOnly && myPool.Count > 0;
+            HashSet<int> pf = usePool ? myPool : null;
+            int emptyRole = side == "radiant" ? radEmptyRole : direEmptyRole;
+            LastPickAdvice lp = isLp ? engine.GetLastPickAdvice(ally, enemy, aRoles, lastPickRoleOverride, pf, emptyRole) : null;
+            RecommendationSet recs = (!isLp && ally.Count < 5 && (ally.Count + enemy.Count) > 0)
+                ? engine.RecommendHeroes(ally, enemy, 0, aRoles, false, 3, pf)
+                : null;
+            overlayWin.UpdateContent(mu, rad, dire, lp, recs, side, isLp, usePool, cal.HotkeyLabel);
+        }
+
+        private int GetRemainingSeconds()
+        {
+            double left = (scanUntilUtc - DateTime.UtcNow).TotalSeconds;
+            return left > 0 ? (int)Math.Ceiling(left) : 0;
+        }
+
+        private void StartTimedScan()
+        {
+            // Ignore hotkey while a scan session is already running (do not reset the timer)
+            if (GetRemainingSeconds() > 0) return;
+            if (radiantIds.Count == 0 && direIds.Count == 0) stabilizer.Reset();
+            scanUntilUtc = DateTime.UtcNow.AddSeconds(ScanDurationSeconds);
+            scanTimer.Stop();
+            scanTimer.Start();
+            UpdateHotkeyButtonUI();
+            if (tray != null) tray.Text = "kiruyhadraft — сканирование (2:10)";
+            ShowToast("Сканирование запущено на 2 мин 10 сек (раз в 2 сек)");
+            TriggerScanAsync();
+        }
+
+        private void TriggerScanAsync()
+        {
+            if (matcher.Count == 0) return;
+            if (Interlocked.CompareExchange(ref scanBusy, 1, 0) != 0) return;
+            CalibrationConfig cSnap = cal;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    ScanResult sr = RunScanCore(cSnap);
+                    if (sr != null && ((sr.RadiantIds.Count + sr.DireIds.Count > 0) || !string.IsNullOrEmpty(sr.DetectedSide)) && sr.Signature != lastScanSig)
+                    {
+                        lastScanSig = sr.Signature;
+                        Dispatcher.BeginInvoke((Action)delegate
+                        {
+                            radiantIds = sr.RadiantIds;
+                            direIds = sr.DireIds;
+                            radRoles = sr.RadRoles;
+                            direRoles = sr.DireRoles;
+                            radEmptyRole = sr.RadEmptyRole;
+                            direEmptyRole = sr.DireEmptyRole;
+                            bool sideAutoChanged = false;
+                            if (!manualSideLock && !string.IsNullOrEmpty(sr.DetectedSide) && sr.DetectedSide != mySide)
+                            {
+                                mySide = sr.DetectedSide;
+                                viewSide = sr.DetectedSide;
+                                sideAutoChanged = true;
+                            }
+                            SaveState();
+                            RenderAll();
+                            SyncDraftMatchups();
+                            int rc = radRoles.Count + direRoles.Count;
+                            string sideSuffix = sideAutoChanged ? (" • Вы: " + (mySide == "radiant" ? "Свет" : "Тьма")) : "";
+                            string emptyRoleNote = "";
+                            int myEmpty = mySide == "radiant" ? radEmptyRole : direEmptyRole;
+                            if ((mySide == "radiant" ? radiantIds.Count : direIds.Count) == 4 && myEmpty >= 1 && myEmpty <= 5)
+                                emptyRoleNote = " • Ластпик: " + engine.GetPosLabel(myEmpty);
+                            ShowToast((rc > 0
+                                ? string.Format("С экрана: Свет {0}/5 • Тьма {1}/5 • Ролей: {2}", radiantIds.Count, direIds.Count, rc)
+                                : string.Format("С экрана: Свет {0}/5 • Тьма {1}/5", radiantIds.Count, direIds.Count)) + sideSuffix + emptyRoleNote);
+                        });
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref scanBusy, 0);
+                }
+            });
+        }
+
+        private ScanResult RunScanCore(CalibrationConfig cSnap)
+        {
+            CaptureBoundsInfo bi = DotaWindowHelper.GetCaptureBounds(cSnap);
+            string bLabel = string.Format("{0} ({1}×{2})", bi.Source == "dota2" ? "окно Dota 2" : "экран", bi.Rect.Width, bi.Rect.Height);
+
+            HashSet<int> used = new HashSet<int>();
+            int[] foundHero = new int[10];
+            double[] foundConf = new double[10];
+            bool[] foundMask = new bool[10];
+
+            using (Bitmap rStrip = ScreenCapture.CaptureTeamRegion(cSnap, bi, true, 0.0, 1.0))
+            using (Bitmap dStrip = ScreenCapture.CaptureTeamRegion(cSnap, bi, false, 0.0, 1.0))
+            {
+                Bitmap[] rSlots = ScreenCapture.SplitFiveSlots(rStrip, cSnap.SlotGap);
+                Bitmap[] dSlots = ScreenCapture.SplitFiveSlots(dStrip, cSnap.SlotGap);
+                for (int i = 0; i < 5; i++)
+                {
+                    SlotMatch m = matcher.MatchSlot(rSlots[i], used, cSnap.MinConf);
+                    if (m.HeroId > 0) { used.Add(m.HeroId); foundHero[i] = m.HeroId; foundConf[i] = m.Confidence; foundMask[i] = true; }
+                    rSlots[i].Dispose();
+                }
+                for (int i = 0; i < 5; i++)
+                {
+                    SlotMatch m = matcher.MatchSlot(dSlots[i], used, cSnap.MinConf);
+                    if (m.HeroId > 0) { used.Add(m.HeroId); foundHero[5 + i] = m.HeroId; foundConf[5 + i] = m.Confidence; foundMask[5 + i] = true; }
+                    dSlots[i].Dispose();
+                }
+            }
+
+            int[] ocr = new int[10];
+            string detectedSide = "";
+            if (used.Count > 0 || bi.Source == "dota2")
+            {
+                Bitmap[] roleStrips = new Bitmap[10];
+                try
+                {
+                    using (Bitmap rr = ScreenCapture.CaptureTeamRegion(cSnap, bi, true, 1.0, 1.05))
+                    using (Bitmap dr = ScreenCapture.CaptureTeamRegion(cSnap, bi, false, 1.0, 1.05))
+                    {
+                        Bitmap[] rRS = ScreenCapture.SplitFiveSlots(rr, cSnap.SlotGap);
+                        Bitmap[] dRS = ScreenCapture.SplitFiveSlots(dr, cSnap.SlotGap);
+                        // Capture ALL 10 slots so empty last-pick slot role and local player nickname are ALWAYS read!
+                        for (int i = 0; i < 5; i++) roleStrips[i] = rRS[i];
+                        for (int i = 0; i < 5; i++) roleStrips[5 + i] = dRS[i];
+                    }
+                    int localSlot;
+                    detectedSide = LocalPlayerTeamDetector.DetectSide(roleStrips, out localSlot);
+                    ocr = RoleOcrReader.ReadRolesFromStrips(roleStrips);
+                }
+                catch { }
+                finally
+                {
+                    for (int i = 0; i < 10; i++) if (roleStrips[i] != null) roleStrips[i].Dispose();
+                }
+            }
+
+            // Anti-flicker update (locks confident heroes, roles including empty slots, and detected team side)
+            stabilizer.UpdateDetectedSide(detectedSide);
+            for (int i = 0; i < 10; i++)
+            {
+                stabilizer.UpdateSlot(i, foundHero[i], foundConf[i], ocr[i]);
+            }
+            lastBoundsLabel = bLabel;
+            return stabilizer.BuildStableResult(bLabel);
+        }
+
+        private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (!listeningHotkey) return;
+            e.Handled = true;
+
+            Key key = (e.Key == Key.System) ? e.SystemKey : e.Key;
+            if (key == Key.LeftCtrl || key == Key.RightCtrl || key == Key.LeftAlt || key == Key.RightAlt ||
+                key == Key.LeftShift || key == Key.RightShift || key == Key.LWin || key == Key.RWin)
+                return;
+
+            if (key == Key.Escape)
+            {
+                listeningHotkey = false;
+                hotkeyPoller.SetPaused(false);
+                UpdateHotkeyButtonUI();
+                return;
+            }
+
+            int mods = 0;
+            List<string> parts = new List<string>();
+            ModifierKeys mk = Keyboard.Modifiers;
+            if ((mk & ModifierKeys.Control) != 0) { mods |= 0x0002; parts.Add("Ctrl"); }
+            if ((mk & ModifierKeys.Alt) != 0) { mods |= 0x0001; parts.Add("Alt"); }
+            if ((mk & ModifierKeys.Shift) != 0) { mods |= 0x0004; parts.Add("Shift"); }
+
+            int vk = KeyInterop.VirtualKeyFromKey(key);
+            bool isFn = (vk >= 112 && vk <= 123) || vk == 19 || vk == 33 || vk == 34 || vk == 35 || vk == 36 || vk == 45 || vk == 145;
+            if (mods == 0 && !isFn)
+            {
+                ShowToast("Используйте F1–F12 или сочетание с Ctrl / Alt / Shift");
+                return;
+            }
+
+            string kName = key.ToString();
+            if (kName.Length == 2 && kName[0] == 'D' && char.IsDigit(kName[1])) kName = kName.Substring(1);
+            parts.Add(kName);
+            string label = string.Join("+", parts.ToArray());
+
+            listeningHotkey = false;
+            hotkeyPoller.SetHotkey(mods, vk);
+            hotkeyPoller.SetPaused(false);
+            cal.HotkeyMods = mods;
+            cal.HotkeyVk = vk;
+            cal.HotkeyLabel = label;
+            cal.Save(calPath);
+            UpdateHotkeyButtonUI();
+            ShowToast("Клавиша сохранена: " + label);
+        }
+
+        private void UpdateHotkeyButtonUI()
+        {
+            if (hotkeyText == null || hotkeyDot == null) return;
+            if (listeningHotkey)
+            {
+                hotkeyDot.Fill = Theme.Accent;
+                hotkeyText.Text = "Нажмите клавиши... (Esc)";
+                return;
+            }
+            if (hotkeyBtn != null && !string.IsNullOrEmpty(lastBoundsLabel))
+            {
+                hotkeyBtn.ToolTip = "Нажмите, чтобы изменить клавишу • " + lastBoundsLabel;
+            }
+            if (overlayWin != null)
+            {
+                int rLeft = GetRemainingSeconds();
+                overlayWin.UpdateStatus(rLeft > 0 ? string.Format("{0}:{1:D2}", rLeft / 60, rLeft % 60) : cal.HotkeyLabel, rLeft > 0);
+            }
+            int rem = GetRemainingSeconds();
+            if (rem > 0)
+            {
+                hotkeyDot.Fill = Theme.Radiant;
+                hotkeyText.Text = string.Format("Скан: {0}:{1:D2}", rem / 60, rem % 60);
+            }
+            else
+            {
+                hotkeyDot.Fill = Theme.Text3;
+                hotkeyText.Text = "Скан: " + cal.HotkeyLabel;
+            }
+        }
+
+        // ===== Persistence =====
+        private void LoadState()
+        {
+            try
+            {
+                if (!File.Exists(statePath)) return;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                SavedState st = js.Deserialize<SavedState>(File.ReadAllText(statePath, Encoding.UTF8));
+                if (st == null) return;
+                radiantIds = (st.radiant ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)).Take(5).ToList();
+                direIds = (st.dire ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)).Take(5).ToList();
+                radRoles = new Dictionary<int, int>();
+                direRoles = new Dictionary<int, int>();
+                if (st.radRoles != null) foreach (var kv in st.radRoles) { int id; if (int.TryParse(kv.Key, out id) && kv.Value >= 1 && kv.Value <= 5) radRoles[id] = kv.Value; }
+                if (st.direRoles != null) foreach (var kv in st.direRoles) { int id; if (int.TryParse(kv.Key, out id) && kv.Value >= 1 && kv.Value <= 5) direRoles[id] = kv.Value; }
+                if (st.viewSide == "radiant" || st.viewSide == "dire") viewSide = st.viewSide;
+                if (st.mySide == "radiant" || st.mySide == "dire") mySide = st.mySide;
+                myPool = new HashSet<int>((st.myPool ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)));
+                poolOnly = st.poolOnly && myPool.Count > 0;
+            }
+            catch { }
+        }
+
+        private void SaveState()
+        {
+            try
+            {
+                SavedState st = new SavedState();
+                st.radiant = radiantIds;
+                st.dire = direIds;
+                foreach (var kv in radRoles) st.radRoles[kv.Key.ToString()] = kv.Value;
+                foreach (var kv in direRoles) st.direRoles[kv.Key.ToString()] = kv.Value;
+                st.myPool = myPool.ToList();
+                st.mySide = mySide;
+                st.poolOnly = poolOnly;
+                st.viewSide = viewSide;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                File.WriteAllText(statePath, js.Serialize(st), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ===== Helpers =====
+        private List<HeroData> GetTeamHeroes(string side)
+        {
+            List<int> ids = side == "radiant" ? radiantIds : direIds;
+            List<HeroData> list = new List<HeroData>();
+            foreach (int id in ids)
+            {
+                HeroData h;
+                if (engine.HeroById.TryGetValue(id, out h)) list.Add(h);
+            }
+            return list;
+        }
+
+        private void SyncDraftMatchups()
+        {
+            List<int> all = new List<int>();
+            all.AddRange(radiantIds);
+            all.AddRange(direIds);
+            if (all.Count > 0) engine.SyncMatchupsAsync(all);
+        }
+
+        private void ShowToast(string msg)
+        {
+            if (toastBorder == null || toastText == null) return;
+            toastText.Text = msg;
+            toastBorder.Visibility = Visibility.Visible;
+            toastTimer.Stop();
+            toastTimer.Start();
+        }
+
+        private void AddHero(int heroId, string explicitSide)
+        {
+            string side = explicitSide ?? activeTarget;
+            if (radiantIds.Contains(heroId) || direIds.Contains(heroId))
+            {
+                ShowToast("Этот герой уже в драфте");
+                return;
+            }
+            List<int> target = side == "radiant" ? radiantIds : direIds;
+            if (target.Count >= 5)
+            {
+                ShowToast(side == "radiant" ? "У Света уже 5 героев" : "У Тьмы уже 5 героев");
+                return;
+            }
+            target.Add(heroId);
+            SaveState();
+            RenderAll();
+            engine.SyncMatchupsAsync(new List<int> { heroId });
+        }
+
+        private void RemoveHero(string side, int heroId)
+        {
+            if (side == "radiant") { radiantIds.Remove(heroId); radRoles.Remove(heroId); }
+            else { direIds.Remove(heroId); direRoles.Remove(heroId); }
+            SaveState();
+            RenderAll();
+        }
+
+        private void CycleHeroRole(string side, int heroId)
+        {
+            Dictionary<int, int> map = side == "radiant" ? radRoles : direRoles;
+            int cur = map.ContainsKey(heroId) ? map[heroId] : 0;
+            int next = cur >= 5 ? 0 : cur + 1;
+            if (next == 0) { map.Remove(heroId); ShowToast("Позиция: авто-подбор"); }
+            else { map[heroId] = next; ShowToast("Позиция: " + next + " (" + engine.GetPosLabel(next) + ")"); }
+            SaveState();
+            RefreshAnalysisAndArena();
+        }
+
+        private void ClearDraft()
+        {
+            radiantIds.Clear();
+            direIds.Clear();
+            radRoles.Clear();
+            direRoles.Clear();
+            radEmptyRole = 0;
+            direEmptyRole = 0;
+            manualSideLock = false;
+            stabilizer.Reset();
+            lastPickRoleOverride = 0;
+            lastPickRoleSide = "";
+            lastScanSig = "";
+            SaveState();
+            RenderAll();
+            ShowToast("Драфт очищен");
+        }
+
+        private void TogglePoolHero(HeroData h)
+        {
+            if (myPool.Contains(h.id))
+            {
+                myPool.Remove(h.id);
+                if (myPool.Count == 0) poolOnly = false;
+                ShowToast(h.name + " убран из вашего пула");
+            }
+            else
+            {
+                myPool.Add(h.id);
+                ShowToast(h.name + " добавлен в ваш пул (" + myPool.Count + ")");
+            }
+            SaveState();
+            RenderHeroGrid();
+            RefreshAnalysisAndArena();
+        }
+
+        private void SetMySide(string side)
+        {
+            mySide = side;
+            viewSide = side;
+            manualSideLock = true;
+            lastPickRoleOverride = 0;
+            lastPickRoleSide = "";
+            SaveState();
+            RenderAll();
+            ShowToast("Моя команда: " + (side == "radiant" ? "Свет" : "Тьма"));
+        }
+
+        // ===== Clean Styled Button Factory =====
+        private System.Windows.Controls.Button MakeFlatButton(object content, SolidColorBrush bg, SolidColorBrush fg, SolidColorBrush borderBrush, Thickness pad, CornerRadius radius, Action onClick)
+        {
+            System.Windows.Controls.Button btn = new System.Windows.Controls.Button();
+            btn.Content = content;
+            btn.Background = bg;
+            btn.Foreground = fg;
+            btn.BorderBrush = borderBrush;
+            btn.BorderThickness = new Thickness(borderBrush == Theme.Transparent ? 0 : 1);
+            btn.Padding = pad;
+            btn.Cursor = System.Windows.Input.Cursors.Hand;
+            btn.Focusable = false;
+            btn.SnapsToDevicePixels = true;
+
+            ControlTemplate tpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(System.Windows.Controls.Control.BackgroundProperty));
+            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(System.Windows.Controls.Control.BorderBrushProperty));
+            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(System.Windows.Controls.Control.BorderThicknessProperty));
+            bd.SetValue(Border.CornerRadiusProperty, radius);
+            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(System.Windows.Controls.Control.PaddingProperty));
+            FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, System.Windows.HorizontalAlignment.Center);
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            bd.AppendChild(cp);
+            tpl.VisualTree = bd;
+            btn.Template = tpl;
+
+            if (onClick != null) btn.Click += delegate { onClick(); };
+            return btn;
+        }
+
+        private void BuildLayout()
+        {
+            Grid rootGrid = new Grid();
+            pageScroll = new ScrollViewer();
+            pageScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Visible;
+            pageScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            pageScroll.Focusable = false;
+            pageScroll.Background = Theme.Bg;
+
+            StackPanel shell = new StackPanel();
+            shell.Margin = new Thickness(20, 14, 20, 28);
+            shell.MaxWidth = 1520;
+
+            shell.Children.Add(BuildTopBar());
+            shell.Children.Add(BuildArena());
+            shell.Children.Add(BuildWorkspace());
+
+            pageScroll.Content = shell;
+            rootGrid.Children.Add(pageScroll);
+
+            // Toast overlay
+            toastBorder = new Border();
+            toastBorder.Background = Theme.Surface3;
+            toastBorder.BorderBrush = Theme.BorderStrong;
+            toastBorder.BorderThickness = new Thickness(1);
+            toastBorder.CornerRadius = new CornerRadius(8);
+            toastBorder.Padding = new Thickness(14, 9, 14, 9);
+            toastBorder.HorizontalAlignment = System.Windows.HorizontalAlignment.Right;
+            toastBorder.VerticalAlignment = VerticalAlignment.Bottom;
+            toastBorder.Margin = new Thickness(0, 0, 22, 22);
+            toastBorder.Visibility = Visibility.Collapsed;
+            toastBorder.IsHitTestVisible = false;
+            toastText = new TextBlock { Foreground = Theme.Text1, FontSize = 12 };
+            toastBorder.Child = toastText;
+            rootGrid.Children.Add(toastBorder);
+
+            Content = rootGrid;
+        }
+
+        private Border BuildTopBar()
+        {
+            Border bar = new Border();
+            bar.Background = Theme.Surface1;
+            bar.BorderBrush = Theme.Border;
+            bar.BorderThickness = new Thickness(1);
+            bar.CornerRadius = new CornerRadius(14);
+            bar.Padding = new Thickness(16, 11, 16, 11);
+            bar.Margin = new Thickness(0, 0, 0, 14);
+
+            DockPanel dp = new DockPanel();
+
+            // Left: Dota 2 logo + kiruyhadraft
+            StackPanel brand = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            BitmapSource logoSrc = ImageCache.BuildDotaLogoBitmap(48);
+            if (logoSrc != null)
+            {
+                System.Windows.Controls.Image img = new System.Windows.Controls.Image
+                {
+                    Source = logoSrc,
+                    Width = 26,
+                    Height = 26,
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                brand.Children.Add(img);
+            }
+            StackPanel brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            TextBlock nameTb = new TextBlock
+            {
+                Text = "kiruyhadraft",
+                FontSize = 16,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Theme.Text1,
+                LineHeight = 18
+            };
+            TextBlock verTb = new TextBlock
+            {
+                Text = "version " + AppVersion,
+                FontSize = 9.5,
+                FontFamily = Theme.Mono,
+                Foreground = Theme.Text3,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            brandText.Children.Add(nameTb);
+            brandText.Children.Add(verTb);
+            brand.Children.Add(brandText);
+            DockPanel.SetDock(brand, Dock.Left);
+            dp.Children.Add(brand);
+
+            // Right: Update pill (hidden unless newer release exists) + Hotkey button + Overlay + Clear
+            StackPanel ctrls = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+
+            updateBtn = MakeFlatButton("Обновить", Theme.AccentDim, Theme.Accent, Theme.AccentBorder, new Thickness(11, 6, 11, 6), new CornerRadius(8), ApplyPendingUpdate);
+            updateBtn.FontSize = 12;
+            updateBtn.FontWeight = FontWeights.Medium;
+            updateBtn.Margin = new Thickness(0, 0, 8, 0);
+            updateBtn.Visibility = Visibility.Collapsed;
+            ctrls.Children.Add(updateBtn);
+
+            hotkeyBtn = new Border
+            {
+                Background = Theme.Bg,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(11, 6, 11, 6),
+                Margin = new Thickness(0, 0, 8, 0),
+                MinWidth = 118,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = "Нажмите, чтобы изменить клавишу (скан запускается на 2 мин 10 сек каждые 2 сек)"
+            };
+            StackPanel hkInner = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            hotkeyDot = new Ellipse { Width = 6, Height = 6, Fill = Theme.Text3, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
+            hotkeyText = new TextBlock { FontSize = 12, Foreground = Theme.Text2, FontFamily = Theme.Mono, VerticalAlignment = VerticalAlignment.Center };
+            hkInner.Children.Add(hotkeyDot);
+            hkInner.Children.Add(hotkeyText);
+            hotkeyBtn.Child = hkInner;
+            hotkeyBtn.MouseLeftButtonUp += delegate
+            {
+                listeningHotkey = !listeningHotkey;
+                hotkeyPoller.SetPaused(listeningHotkey);
+                UpdateHotkeyButtonUI();
+                Focus();
+            };
+            hotkeyBtn.MouseEnter += delegate { hotkeyBtn.BorderBrush = Theme.BorderStrong; hotkeyText.Foreground = Theme.Text1; };
+            hotkeyBtn.MouseLeave += delegate { hotkeyBtn.BorderBrush = Theme.Border; hotkeyText.Foreground = Theme.Text2; };
+            ctrls.Children.Add(hotkeyBtn);
+            UpdateHotkeyButtonUI();
+
+            overlayToggleBtn = MakeFlatButton("Оверлей", Theme.Transparent, Theme.Text2, Theme.Border, new Thickness(11, 6, 11, 6), new CornerRadius(8), ToggleOverlay);
+            overlayToggleBtn.FontSize = 12;
+            overlayToggleBtn.Margin = new Thickness(0, 0, 8, 0);
+            overlayToggleBtn.ToolTip = "Компактное окно поверх Dota 2 (герои, контрпики и сводка драфта)";
+            ctrls.Children.Add(overlayToggleBtn);
+
+            System.Windows.Controls.Button clearBtn = MakeFlatButton("Очистить", Theme.Transparent, Theme.Text2, Theme.Border, new Thickness(12, 6, 12, 6), new CornerRadius(8), ClearDraft);
+            clearBtn.FontSize = 12;
+            clearBtn.MouseEnter += delegate { clearBtn.Background = Theme.Surface2; clearBtn.Foreground = Theme.Text1; };
+            clearBtn.MouseLeave += delegate { clearBtn.Background = Theme.Transparent; clearBtn.Foreground = Theme.Text2; };
+            ctrls.Children.Add(clearBtn);
+
+            DockPanel.SetDock(ctrls, Dock.Right);
+            dp.Children.Add(ctrls);
+
+            bar.Child = dp;
+            return bar;
+        }
+
+        private Border BuildArena()
+        {
+            Border arena = new Border
+            {
+                Background = Theme.Surface1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(16),
+                Margin = new Thickness(0, 0, 0, 14)
+            };
+
+            StackPanel sp = new StackPanel();
+
+            Grid main = new Grid();
+            main.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            main.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(272) });
+            main.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            // Radiant block
+            StackPanel radBlock = new StackPanel { Margin = new Thickness(0, 0, 14, 0) };
+            DockPanel radHead = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+            StackPanel radTitle = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            radTitle.Children.Add(new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(2), Background = Theme.Radiant, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
+            radTitle.Children.Add(new TextBlock { Text = "Свет (Radiant)", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, VerticalAlignment = VerticalAlignment.Center });
+            myRadBtn = MakeFlatButton("Моя", Theme.Transparent, Theme.Text3, Theme.Border, new Thickness(6, 1, 6, 1), new CornerRadius(4), delegate { SetMySide("radiant"); });
+            myRadBtn.FontSize = 10;
+            myRadBtn.Margin = new Thickness(8, 0, 0, 0);
+            radTitle.Children.Add(myRadBtn);
+            radHead.Children.Add(radTitle);
+            radMetaText = new TextBlock { Text = "0/5 героев", FontSize = 11.5, Foreground = Theme.Text3, FontFamily = Theme.Mono, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            DockPanel.SetDock(radMetaText, Dock.Right);
+            radHead.Children.Add(radMetaText);
+            radBlock.Children.Add(radHead);
+            radiantSlotsGrid = new Grid();
+            for (int i = 0; i < 5; i++) radiantSlotsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            radBlock.Children.Add(radiantSlotsGrid);
+            Grid.SetColumn(radBlock, 0);
+            main.Children.Add(radBlock);
+
+            // Center Verdict
+            Border vc = new Border
+            {
+                Background = Theme.Surface2,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(14, 11, 14, 11),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            StackPanel vcSp = new StackPanel();
+            Grid vTop = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            vTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            vTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            vTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            radProbText = new TextBlock { Text = "50.0%", FontSize = 17, FontWeight = FontWeights.SemiBold, FontFamily = Theme.Mono, Foreground = Theme.Radiant };
+            TextBlock vLbl = new TextBlock { Text = "Оценка драфта", FontSize = 11, Foreground = Theme.Text3, HorizontalAlignment = System.Windows.HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            direProbText = new TextBlock { Text = "50.0%", FontSize = 17, FontWeight = FontWeights.SemiBold, FontFamily = Theme.Mono, Foreground = Theme.Dire };
+            Grid.SetColumn(vLbl, 1);
+            Grid.SetColumn(direProbText, 2);
+            vTop.Children.Add(radProbText);
+            vTop.Children.Add(vLbl);
+            vTop.Children.Add(direProbText);
+            vcSp.Children.Add(vTop);
+
+            Grid barGrid = new Grid { Height = 8, Margin = new Thickness(0, 0, 0, 8) };
+            barGrid.Children.Add(new Border { Background = Theme.Dire, CornerRadius = new CornerRadius(4) });
+            tugFill = new Border { Background = Theme.Radiant, CornerRadius = new CornerRadius(4, 0, 0, 4), HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Width = 122 };
+            barGrid.Children.Add(tugFill);
+            barGrid.Children.Add(new Border { Width = 2, Background = Theme.Bg, HorizontalAlignment = System.Windows.HorizontalAlignment.Center });
+            vcSp.Children.Add(barGrid);
+
+            verdictTitle = new TextBlock { Text = "Добавьте героев для анализа", FontSize = 12.5, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, TextAlignment = TextAlignment.Center, Margin = new Thickness(0, 0, 0, 3) };
+            verdictNote = new TextBlock { Text = "", FontSize = 11, Foreground = Theme.Text2, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
+            vcSp.Children.Add(verdictTitle);
+            vcSp.Children.Add(verdictNote);
+            vc.Child = vcSp;
+            Grid.SetColumn(vc, 1);
+            main.Children.Add(vc);
+
+            // Dire block
+            StackPanel direBlock = new StackPanel { Margin = new Thickness(14, 0, 0, 0) };
+            DockPanel direHead = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+            StackPanel direTitle = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            direTitle.Children.Add(new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(2), Background = Theme.Dire, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
+            direTitle.Children.Add(new TextBlock { Text = "Тьма (Dire)", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, VerticalAlignment = VerticalAlignment.Center });
+            myDireBtn = MakeFlatButton("Моя", Theme.Transparent, Theme.Text3, Theme.Border, new Thickness(6, 1, 6, 1), new CornerRadius(4), delegate { SetMySide("dire"); });
+            myDireBtn.FontSize = 10;
+            myDireBtn.Margin = new Thickness(8, 0, 0, 0);
+            direTitle.Children.Add(myDireBtn);
+            direHead.Children.Add(direTitle);
+            direMetaText = new TextBlock { Text = "0/5 героев", FontSize = 11.5, Foreground = Theme.Text3, FontFamily = Theme.Mono, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            DockPanel.SetDock(direMetaText, Dock.Right);
+            direHead.Children.Add(direMetaText);
+            direBlock.Children.Add(direHead);
+            direSlotsGrid = new Grid();
+            for (int i = 0; i < 5; i++) direSlotsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            direBlock.Children.Add(direSlotsGrid);
+            Grid.SetColumn(direBlock, 2);
+            main.Children.Add(direBlock);
+
+            sp.Children.Add(main);
+
+            // Last-Pick Spotlight Container (auto-shown at 4v4 / 4v5)
+            lastPickContainer = new Border
+            {
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Margin = new Thickness(0, 12, 0, 0),
+                Padding = new Thickness(0, 12, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            lastPickHost = new StackPanel();
+            lastPickContainer.Child = lastPickHost;
+            sp.Children.Add(lastPickContainer);
+
+            arena.Child = sp;
+            return arena;
+        }
+
+        private Grid BuildWorkspace()
+        {
+            Grid ws = new Grid();
+            ws.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(364) });
+            ws.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            ws.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border pickerPanel = BuildPickerPanel();
+            Grid.SetColumn(pickerPanel, 0);
+            ws.Children.Add(pickerPanel);
+
+            Border analysisPanel = BuildAnalysisPanel();
+            Grid.SetColumn(analysisPanel, 2);
+            ws.Children.Add(analysisPanel);
+
+            return ws;
+        }
+
+        private Border BuildPickerPanel()
+        {
+            Border panel = new Border
+            {
+                Background = Theme.Surface1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(14),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+
+            StackPanel sp = new StackPanel();
+
+            // Header + Radiant/Dire toggle
+            DockPanel head = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            head.Children.Add(new TextBlock { Text = "Выбор героя", FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, VerticalAlignment = VerticalAlignment.Center });
+            StackPanel targetSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            targetRadBtn = MakeFlatButton("Свет", Theme.RadiantDim, Theme.Text1, Theme.Radiant, new Thickness(11, 5, 11, 5), new CornerRadius(6), delegate { activeTarget = "radiant"; RenderAll(); });
+            targetRadBtn.FontSize = 12;
+            targetRadBtn.Margin = new Thickness(0, 0, 4, 0);
+            targetDireBtn = MakeFlatButton("Тьма", Theme.Bg, Theme.Text2, Theme.Border, new Thickness(11, 5, 11, 5), new CornerRadius(6), delegate { activeTarget = "dire"; RenderAll(); });
+            targetDireBtn.FontSize = 12;
+            targetSp.Children.Add(targetRadBtn);
+            targetSp.Children.Add(targetDireBtn);
+            DockPanel.SetDock(targetSp, Dock.Right);
+            head.Children.Add(targetSp);
+            sp.Children.Add(head);
+
+            // Search box
+            Border sWrap = new Border
+            {
+                Background = Theme.Bg,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 0, 10, 0),
+                Height = 36,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            Grid sg = new Grid();
+            searchPlaceholder = new TextBlock { Text = "Поиск: Anti-Mage, пудж, сф...", FontSize = 12.5, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+            searchBox = new System.Windows.Controls.TextBox
+            {
+                Background = Theme.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = Theme.Text1,
+                CaretBrush = Theme.Accent,
+                FontSize = 12.5,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            searchBox.RequestBringIntoView += delegate(object s, RequestBringIntoViewEventArgs e) { e.Handled = true; };
+            searchBox.TextChanged += delegate
+            {
+                searchQuery = searchBox.Text ?? "";
+                searchPlaceholder.Visibility = string.IsNullOrEmpty(searchQuery) ? Visibility.Visible : Visibility.Collapsed;
+                RenderHeroGrid();
+            };
+            sg.Children.Add(searchPlaceholder);
+            sg.Children.Add(searchBox);
+            sWrap.Child = sg;
+            sp.Children.Add(sWrap);
+
+            // Attribute filter row
+            Grid attrRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            string[][] attrs = new string[][] {
+                new string[] { "all", "Все", "" },
+                new string[] { "str", "Сила", "#C76253" },
+                new string[] { "agi", "Ловк.", "#5EA86D" },
+                new string[] { "int", "Инт.", "#5B93C9" },
+                new string[] { "uni", "Универ.", "#B8985A" }
+            };
+            for (int i = 0; i < attrs.Length; i++)
+            {
+                attrRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                string aId = attrs[i][0];
+                string aLabel = attrs[i][1];
+                string aCol = attrs[i][2];
+
+                StackPanel aInner = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                if (!string.IsNullOrEmpty(aCol))
+                    aInner.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = Theme.B(aCol), Margin = new Thickness(0, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center });
+                aInner.Children.Add(new TextBlock { Text = aLabel, FontSize = 11 });
+
+                System.Windows.Controls.Button ab = MakeFlatButton(aInner, Theme.Surface2, Theme.Text2, Theme.Border, new Thickness(4, 6, 4, 6), new CornerRadius(6), delegate
+                {
+                    attrFilter = aId;
+                    UpdateAttrButtons();
+                    RenderHeroGrid();
+                });
+                ab.Margin = new Thickness(i == 0 ? 0 : 3, 0, 0, 0);
+                attrBtns[aId] = ab;
+                Grid.SetColumn(ab, i);
+                attrRow.Children.Add(ab);
+            }
+            sp.Children.Add(attrRow);
+
+            // Hero grid inside scroll viewer (NO attribute dots, NO footer!)
+            gridScroll = new ScrollViewer
+            {
+                Height = 560,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Focusable = false
+            };
+            heroGrid = new UniformGrid { Columns = 4, VerticalAlignment = VerticalAlignment.Top };
+            gridScroll.Content = heroGrid;
+            sp.Children.Add(gridScroll);
+
+            panel.Child = sp;
+            return panel;
+        }
+
+        private Border BuildAnalysisPanel()
+        {
+            Border panel = new Border
+            {
+                Background = Theme.Surface1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+
+            StackPanel sp = new StackPanel();
+
+            // Tabs header bar
+            Border tabBar = new Border
+            {
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(16, 0, 16, 0)
+            };
+            DockPanel tdp = new DockPanel();
+            StackPanel tabsRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+
+            string[][] tabs = new string[][] {
+                new string[] { "overview", "Обзор" },
+                new string[] { "recommend", "Рекомендации" },
+                new string[] { "strengths", "Сильные и слабые" },
+                new string[] { "items", "Предметы" }
+            };
+            foreach (string[] t in tabs)
+            {
+                string tId = t[0];
+                string tLbl = t[1];
+                Grid tg = new Grid { Margin = new Thickness(0, 0, 8, 0) };
+                System.Windows.Controls.Button tb = MakeFlatButton(tLbl, Theme.Transparent, Theme.Text2, Theme.Transparent, new Thickness(12, 14, 12, 14), new CornerRadius(0), delegate
+                {
+                    activeTab = tId;
+                    RenderAll();
+                });
+                tb.FontSize = 13;
+                tb.FontWeight = FontWeights.Medium;
+                Border ul = new Border { Height = 2, Background = Theme.Accent, CornerRadius = new CornerRadius(2, 2, 0, 0), VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(8, 0, 8, 0), Visibility = Visibility.Collapsed };
+                tg.Children.Add(tb);
+                tg.Children.Add(ul);
+                tabBtns[tId] = tb;
+                tabUnderlines[tId] = ul;
+                tabsRow.Children.Add(tg);
+            }
+            tdp.Children.Add(tabsRow);
+
+            // Side switcher (shown on Recommend & Items tabs)
+            sideSwitchWrap = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            sideSwitchWrap.Children.Add(new TextBlock { Text = "Анализ для:", FontSize = 12, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            Border segBg = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(2) };
+            StackPanel segSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            sideRadBtn = MakeFlatButton("Свет", Theme.Surface3, Theme.Text1, Theme.Transparent, new Thickness(10, 5, 10, 5), new CornerRadius(6), delegate { viewSide = "radiant"; SaveState(); RenderAll(); });
+            sideRadBtn.FontSize = 12;
+            sideDireBtn = MakeFlatButton("Тьма", Theme.Transparent, Theme.Text2, Theme.Transparent, new Thickness(10, 5, 10, 5), new CornerRadius(6), delegate { viewSide = "dire"; SaveState(); RenderAll(); });
+            sideDireBtn.FontSize = 12;
+            segSp.Children.Add(sideRadBtn);
+            segSp.Children.Add(sideDireBtn);
+            segBg.Child = segSp;
+            sideSwitchWrap.Children.Add(segBg);
+            DockPanel.SetDock(sideSwitchWrap, Dock.Right);
+            tdp.Children.Add(sideSwitchWrap);
+
+            tabBar.Child = tdp;
+            sp.Children.Add(tabBar);
+
+            tabContent = new StackPanel { Margin = new Thickness(18) };
+            sp.Children.Add(tabContent);
+
+            panel.Child = sp;
+            return panel;
+        }
+
+        // ===== Render Helpers =====
+        private void UpdateAttrButtons()
+        {
+            foreach (var kv in attrBtns)
+            {
+                bool active = kv.Key == attrFilter;
+                kv.Value.Background = active ? Theme.Surface3 : Theme.Surface2;
+                kv.Value.BorderBrush = active ? Theme.BorderStrong : Theme.Border;
+                kv.Value.Foreground = active ? Theme.Text1 : Theme.Text2;
+            }
+        }
+
+        private void RenderAll()
+        {
+            targetRadBtn.Background = activeTarget == "radiant" ? Theme.RadiantDim : Theme.Bg;
+            targetRadBtn.BorderBrush = activeTarget == "radiant" ? Theme.Radiant : Theme.Border;
+            targetRadBtn.Foreground = activeTarget == "radiant" ? Theme.Text1 : Theme.Text2;
+
+            targetDireBtn.Background = activeTarget == "dire" ? Theme.DireDim : Theme.Bg;
+            targetDireBtn.BorderBrush = activeTarget == "dire" ? Theme.Dire : Theme.Border;
+            targetDireBtn.Foreground = activeTarget == "dire" ? Theme.Text1 : Theme.Text2;
+
+            foreach (var kv in tabBtns)
+            {
+                bool act = kv.Key == activeTab;
+                kv.Value.Foreground = act ? Theme.Text1 : Theme.Text2;
+                tabUnderlines[kv.Key].Visibility = act ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            sideRadBtn.Background = viewSide == "radiant" ? Theme.Surface3 : Theme.Transparent;
+            sideRadBtn.Foreground = viewSide == "radiant" ? Theme.Text1 : Theme.Text2;
+            sideDireBtn.Background = viewSide == "dire" ? Theme.Surface3 : Theme.Transparent;
+            sideDireBtn.Foreground = viewSide == "dire" ? Theme.Text1 : Theme.Text2;
+            sideSwitchWrap.Visibility = (activeTab == "recommend" || activeTab == "items") ? Visibility.Visible : Visibility.Hidden;
+
+            UpdateAttrButtons();
+            RenderHeroGrid();
+            RefreshAnalysisAndArena();
+        }
+
+        private void RenderHeroGrid()
+        {
+            string q = searchQuery.Trim().ToLowerInvariant();
+            string mapAttr = attrFilter == "uni" ? "all" : attrFilter;
+            List<int> sortedTaken = radiantIds.Concat(direIds).OrderBy(x => x).ToList();
+            List<int> sortedPool = myPool.OrderBy(x => x).ToList();
+            string gridSig = mapAttr + "|" + attrFilter + "|" + q + "|" +
+                             string.Join(",", sortedTaken.ConvertAll(x => x.ToString()).ToArray()) + "|" +
+                             string.Join(",", sortedPool.ConvertAll(x => x.ToString()).ToArray());
+            if (gridSig == lastGridSig && heroGrid.Children.Count > 0) return;
+            lastGridSig = gridSig;
+
+            double prevGridOffset = gridScroll != null ? gridScroll.VerticalOffset : 0;
+            heroGridImgBindings.Clear();
+            heroGrid.Children.Clear();
+            HashSet<int> taken = new HashSet<int>(sortedTaken);
+
+            foreach (HeroData h in engine.Heroes)
+            {
+                if (attrFilter != "all" && h.attr != mapAttr) continue;
+                if (q.Length > 0)
+                {
+                    bool hit = h.name.ToLowerInvariant().Contains(q) || h.slug.ToLowerInvariant().Contains(q);
+                    if (!hit)
+                    {
+                        HeroProfile hp = engine.GetProfile(h);
+                        hit = hp.ru.Any(a => a.ToLowerInvariant().Contains(q));
+                    }
+                    if (!hit) continue;
+                }
+
+                bool isTaken = taken.Contains(h.id);
+                bool inPool = myPool.Contains(h.id);
+                Border tile = new Border
+                {
+                    Height = 52,
+                    Margin = new Thickness(0, 0, 5, 5),
+                    CornerRadius = new CornerRadius(6),
+                    BorderBrush = inPool ? Theme.Accent : Theme.Border,
+                    BorderThickness = new Thickness(1.5),
+                    Background = Theme.Bg,
+                    ClipToBounds = true,
+                    Opacity = isTaken ? 0.25 : 1.0,
+                    Cursor = isTaken ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand,
+                    ToolTip = h.name + (inPool ? " (в вашем пуле • ПКМ — убрать)" : " (ПКМ — добавить в пул)")
+                };
+
+                Grid g = new Grid();
+                System.Windows.Controls.Image img = new System.Windows.Controls.Image
+                {
+                    Stretch = Stretch.UniformToFill
+                };
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Linear);
+                BindHeroImage(img, h, true);
+                g.Children.Add(img);
+
+                // Bottom gradient scrim + hero name (NO attribute dots!)
+                Border scrim = new Border
+                {
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Padding = new Thickness(2, 8, 2, 2),
+                    Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90)
+                };
+                scrim.Child = new TextBlock
+                {
+                    Text = h.name,
+                    FontSize = 9,
+                    Foreground = Theme.Text1,
+                    TextAlignment = TextAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                g.Children.Add(scrim);
+                tile.Child = g;
+
+                if (!isTaken)
+                {
+                    int hid = h.id;
+                    HeroData hRef = h;
+                    tile.MouseEnter += delegate { tile.BorderBrush = Theme.Accent; };
+                    tile.MouseLeave += delegate { tile.BorderBrush = myPool.Contains(hid) ? Theme.Accent : Theme.Border; };
+                    tile.MouseLeftButtonUp += delegate { AddHero(hid, null); };
+                    tile.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; TogglePoolHero(hRef); };
+                }
+
+                heroGrid.Children.Add(tile);
+            }
+            if (gridScroll != null && prevGridOffset > 0)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)delegate
+                {
+                    if (gridScroll != null) gridScroll.ScrollToVerticalOffset(prevGridOffset);
+                });
+            }
+        }
+
+        private void RefreshAnalysisAndArena()
+        {
+            double prevPageOffset = pageScroll != null ? pageScroll.VerticalOffset : 0;
+            bool sameTab = (activeTab == lastRenderedTab);
+            lastRenderedTab = activeTab;
+            activeImgBindings.Clear();
+            List<HeroData> rad = GetTeamHeroes("radiant");
+            List<HeroData> dire = GetTeamHeroes("dire");
+            MatchupAnalysis mu = engine.AnalyzeMatchup(rad, dire, radRoles, direRoles);
+
+            if (myRadBtn != null && myDireBtn != null)
+            {
+                bool rMine = mySide == "radiant";
+                myRadBtn.Background = rMine ? Theme.RadiantDim : Theme.Transparent;
+                myRadBtn.BorderBrush = rMine ? Theme.RadiantBorder : Theme.Border;
+                myRadBtn.Foreground = rMine ? Theme.Radiant : Theme.Text3;
+
+                myDireBtn.Background = !rMine ? Theme.DireDim : Theme.Transparent;
+                myDireBtn.BorderBrush = !rMine ? Theme.DireBorder : Theme.Border;
+                myDireBtn.Foreground = !rMine ? Theme.Dire : Theme.Text3;
+            }
+
+            radMetaText.Text = string.Format("{0}/5 героев", rad.Count);
+            direMetaText.Text = string.Format("{0}/5 героев", dire.Count);
+            RenderTeamSlots(radiantSlotsGrid, "radiant", rad, mu.Radiant.PosInfo);
+            RenderTeamSlots(direSlotsGrid, "dire", dire, mu.Dire.PosInfo);
+
+            radProbText.Text = string.Format("{0:0.0}%", mu.RadWinProb);
+            direProbText.Text = string.Format("{0:0.0}%", mu.DireWinProb);
+            tugFill.Width = Math.Max(0, Math.Min(244, 244.0 * (mu.RadWinProb / 100.0)));
+            verdictTitle.Text = mu.VerdictTitle;
+            verdictNote.Text = mu.VerdictNote;
+
+            RenderLastPickBanner();
+
+            tabContent.Children.Clear();
+            if (activeTab == "overview") RenderOverviewTab(mu, rad, dire);
+            else if (activeTab == "recommend") RenderRecommendTab();
+            else if (activeTab == "strengths") RenderStrengthsTab(mu);
+            else if (activeTab == "items") RenderItemsTab();
+            RefreshOverlay();
+            if (pageScroll != null && sameTab && prevPageOffset > 0)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)delegate
+                {
+                    if (pageScroll != null) pageScroll.ScrollToVerticalOffset(prevPageOffset);
+                });
+            }
+        }
+
+        private void RenderTeamSlots(Grid container, string side, List<HeroData> list, PositionInfo posInfo)
+        {
+            container.Children.Clear();
+            SolidColorBrush sideBorder = side == "radiant" ? Theme.RadiantBorder : Theme.DireBorder;
+
+            for (int i = 0; i < 5; i++)
+            {
+                Border slot = new Border
+                {
+                    Height = 62,
+                    Margin = new Thickness(i == 0 ? 0 : 6, 0, 0, 0),
+                    CornerRadius = new CornerRadius(6),
+                    BorderThickness = new Thickness(1),
+                    ClipToBounds = true
+                };
+
+                if (i < list.Count)
+                {
+                    HeroData h = list[i];
+                    int pos = i < posInfo.Assignment.Count ? posInfo.Assignment[i] : 1;
+                    bool verified = i < posInfo.Sources.Count && posInfo.Sources[i] == "verified";
+
+                    slot.Background = Theme.Surface2;
+                    slot.BorderBrush = sideBorder;
+
+                    Grid g = new Grid();
+                    System.Windows.Controls.Image img = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    BindHeroImage(img, h, false);
+                    g.Children.Add(img);
+
+                    // Bottom name
+                    Border scrim = new Border
+                    {
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Padding = new Thickness(3, 12, 3, 3),
+                        Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(240, 10, 12, 14), 90)
+                    };
+                    scrim.Child = new TextBlock
+                    {
+                        Text = h.name,
+                        FontSize = 10,
+                        FontWeight = FontWeights.Medium,
+                        Foreground = Theme.Text1,
+                        TextAlignment = TextAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    };
+                    g.Children.Add(scrim);
+
+                    // Role badge (click to cycle 1..5 -> auto)
+                    int hid = h.id;
+                    string sSide = side;
+                    Border roleBadge = new Border
+                    {
+                        MinWidth = 18,
+                        Height = 18,
+                        Padding = new Thickness(4, 0, 4, 0),
+                        CornerRadius = new CornerRadius(4),
+                        Background = Theme.B("#DB0E1013"),
+                        BorderBrush = verified ? Theme.AccentBorder : Theme.Border,
+                        BorderThickness = new Thickness(1),
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Margin = new Thickness(4, 4, 0, 0),
+                        Cursor = System.Windows.Input.Cursors.Hand,
+                        ToolTip = string.Format("{0} (клик — сменить роль)", engine.GetPosLabel(pos))
+                    };
+                    roleBadge.Child = new TextBlock
+                    {
+                        Text = pos.ToString(),
+                        FontSize = 10,
+                        FontFamily = Theme.Mono,
+                        Foreground = verified ? Theme.Accent : Theme.Text2,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    roleBadge.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        CycleHeroRole(sSide, hid);
+                    };
+                    g.Children.Add(roleBadge);
+
+                    // Remove X button (shown on hover)
+                    Border rmBtn = new Border
+                    {
+                        Width = 18,
+                        Height = 18,
+                        CornerRadius = new CornerRadius(4),
+                        Background = Theme.B("#DB0E1013"),
+                        BorderBrush = Theme.Border,
+                        BorderThickness = new Thickness(1),
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Margin = new Thickness(0, 4, 4, 0),
+                        Cursor = System.Windows.Input.Cursors.Hand,
+                        Opacity = 0
+                    };
+                    rmBtn.Child = new TextBlock
+                    {
+                        Text = "×",
+                        FontSize = 12,
+                        Foreground = Theme.Text2,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, -1, 0, 0)
+                    };
+                    rmBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        RemoveHero(sSide, hid);
+                    };
+                    g.Children.Add(rmBtn);
+                    slot.MouseEnter += delegate { rmBtn.Opacity = 1; };
+                    slot.MouseLeave += delegate { rmBtn.Opacity = 0; };
+
+                    slot.Child = g;
+                }
+                else
+                {
+                    bool isNext = activeTarget == side && i == list.Count;
+                    slot.Background = Theme.Bg;
+                    slot.BorderBrush = isNext ? Theme.Accent : Theme.BorderStrong;
+                    slot.Cursor = System.Windows.Input.Cursors.Hand;
+                    string sSide = side;
+                    slot.Child = new TextBlock
+                    {
+                        Text = "Слот " + (i + 1),
+                        FontSize = 11,
+                        Foreground = Theme.Text3,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    slot.MouseLeftButtonUp += delegate
+                    {
+                        activeTarget = sSide;
+                        RenderAll();
+                        searchBox.Focus();
+                    };
+                }
+
+                Grid.SetColumn(slot, i);
+                container.Children.Add(slot);
+            }
+        }
+
+        // ===== Last-Pick Spotlight (4v4 / 4v5 / 5v4) =====
+        private void RenderLastPickBanner()
+        {
+            lastPickHost.Children.Clear();
+            int rc = radiantIds.Count, dc = direIds.Count;
+            bool active = false, bothFour = false;
+            string side = viewSide;
+
+            if (rc == 4 && dc == 4) { active = true; bothFour = true; side = viewSide; }
+            else if (rc == 4 && dc == 5) { active = true; side = "radiant"; }
+            else if (rc == 5 && dc == 4) { active = true; side = "dire"; }
+
+            if (!active)
+            {
+                lastPickRoleOverride = 0;
+                lastPickRoleSide = "";
+                lastPickContainer.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(lastPickRoleSide) && lastPickRoleSide != side)
+            {
+                lastPickRoleOverride = 0;
+                lastPickRoleSide = "";
+            }
+
+            string opp = side == "radiant" ? "dire" : "radiant";
+            List<HeroData> ally = GetTeamHeroes(side);
+            List<HeroData> enemy = GetTeamHeroes(opp);
+            Dictionary<int, int> aRoles = side == "radiant" ? radRoles : direRoles;
+            HashSet<int> pf = (poolOnly && myPool.Count > 0) ? myPool : null;
+            int emptyRole = side == "radiant" ? radEmptyRole : direEmptyRole;
+            LastPickAdvice lp = engine.GetLastPickAdvice(ally, enemy, aRoles, lastPickRoleOverride, pf, emptyRole);
+
+            lastPickContainer.Visibility = Visibility.Visible;
+
+            DockPanel head = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            StackPanel hl = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Border badge = new Border
+            {
+                Background = Theme.AccentDim,
+                BorderBrush = Theme.AccentBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            badge.Child = new TextBlock { Text = "Ластпик", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Theme.Accent };
+            hl.Children.Add(badge);
+            string sideGen = side == "radiant" ? "Света" : "Тьмы";
+            string roleNote = lp.RoleMeta.Source == "exact" ? ("свободная роль: " + lp.RoleMeta.Label)
+                : lp.RoleMeta.Source == "manual" ? ("выбрана роль: " + lp.RoleMeta.Label)
+                : ("основная свободная роль: " + lp.RoleMeta.Label);
+            hl.Children.Add(new TextBlock { Text = "Рекомендация для " + sideGen, FontSize = 13, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
+            hl.Children.Add(new TextBlock { Text = "• " + roleNote, FontSize = 12, Foreground = Theme.Text2, VerticalAlignment = VerticalAlignment.Center });
+            head.Children.Add(hl);
+
+            StackPanel hr = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            if (bothFour)
+            {
+                Border swBg = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(2), Margin = new Thickness(0, 0, 10, 0) };
+                StackPanel swSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                System.Windows.Controls.Button bR = MakeFlatButton("Свет", side == "radiant" ? Theme.RadiantDim : Theme.Transparent, side == "radiant" ? Theme.Text1 : Theme.Text2, Theme.Transparent, new Thickness(9, 4, 9, 4), new CornerRadius(4), delegate { viewSide = "radiant"; lastPickRoleOverride = 0; SaveState(); RenderAll(); });
+                bR.FontSize = 11;
+                System.Windows.Controls.Button bD = MakeFlatButton("Тьма", side == "dire" ? Theme.DireDim : Theme.Transparent, side == "dire" ? Theme.Text1 : Theme.Text2, Theme.Transparent, new Thickness(9, 4, 9, 4), new CornerRadius(4), delegate { viewSide = "dire"; lastPickRoleOverride = 0; SaveState(); RenderAll(); });
+                bD.FontSize = 11;
+                swSp.Children.Add(bR);
+                swSp.Children.Add(bD);
+                swBg.Child = swSp;
+                hr.Children.Add(swBg);
+            }
+
+            // Role override pills 1..5
+            for (int p = 1; p <= 5; p++)
+            {
+                int pos = p;
+                bool isAct = pos == lp.RoleMeta.Role;
+                bool isMiss = lp.RoleMeta.Missing.Contains(pos);
+                System.Windows.Controls.Button rb = MakeFlatButton(
+                    pos.ToString(),
+                    isAct ? Theme.AccentDim : Theme.Bg,
+                    isAct ? Theme.Accent : (isMiss ? Theme.Text1 : Theme.Text2),
+                    isAct ? Theme.Accent : (isMiss ? Theme.AccentBorder : Theme.Border),
+                    new Thickness(7, 3, 7, 3),
+                    new CornerRadius(5),
+                    delegate { lastPickRoleOverride = pos; lastPickRoleSide = side; RefreshAnalysisAndArena(); });
+                rb.FontFamily = Theme.Mono;
+                rb.FontSize = 11;
+                rb.ToolTip = engine.GetPosLabel(pos);
+                rb.Margin = new Thickness(0, 0, 4, 0);
+                hr.Children.Add(rb);
+            }
+
+            System.Windows.Controls.Button allBtn = MakeFlatButton("Все варианты →", Theme.Surface2, Theme.Text2, Theme.Border, new Thickness(10, 4, 10, 4), new CornerRadius(6), delegate
+            {
+                viewSide = side;
+                roleFilter = lp.RoleMeta.Role;
+                activeTab = "recommend";
+                SaveState();
+                RenderAll();
+            });
+            allBtn.FontSize = 11;
+            allBtn.Margin = new Thickness(6, 0, 0, 0);
+            hr.Children.Add(allBtn);
+
+            DockPanel.SetDock(hr, Dock.Right);
+            head.Children.Add(hr);
+            lastPickHost.Children.Add(head);
+
+            // Top 3 recommendation cards
+            Grid picks = new Grid();
+            picks.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.45, GridUnitType.Star) });
+            picks.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            picks.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            for (int i = 0; i < lp.Top.Count; i++)
+            {
+                HeroRecommendation item = lp.Top[i];
+                bool primary = i == 0;
+                Border card = new Border
+                {
+                    Background = primary ? Theme.Surface2 : Theme.Bg,
+                    BorderBrush = primary ? Theme.AccentBorder : Theme.Border,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(10),
+                    Margin = new Thickness(i == 0 ? 0 : 10, 0, 0, 0)
+                };
+                Grid cg = new Grid();
+                cg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(primary ? 88 : 72) });
+                cg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                cg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                Border imgBox = new Border { Width = primary ? 84 : 68, Height = primary ? 48 : 40, CornerRadius = new CornerRadius(6), ClipToBounds = true, BorderBrush = Theme.Border, BorderThickness = new Thickness(1) };
+                System.Windows.Controls.Image im = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
+                BindHeroImage(im, item.Hero, false);
+                imgBox.Child = im;
+                cg.Children.Add(imgBox);
+
+                StackPanel body = new StackPanel { Margin = new Thickness(8, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+                StackPanel nr = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                nr.Children.Add(new TextBlock { Text = "#" + (i + 1), FontFamily = Theme.Mono, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Theme.Accent, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+                nr.Children.Add(new TextBlock { Text = item.Hero.name, FontSize = primary ? 13.5 : 12.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 6, 0) });
+                nr.Children.Add(new TextBlock { Text = string.Format("WR {0:0.0}%", item.Wr), FontSize = 10.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center });
+                body.Children.Add(nr);
+                string rTxt = item.GoodReasons.Count > 0
+                    ? string.Join(" • ", item.GoodReasons.Take(primary ? 2 : 1).Select(r => r.Text).ToArray())
+                    : string.Format("Хорошая посадка на роль {0} и винрейт {1:0.0}%.", lp.RoleMeta.Label.ToLowerInvariant(), item.Wr);
+                body.Children.Add(new TextBlock { Text = rTxt, FontSize = 11, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxHeight = 32, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) });
+                Grid.SetColumn(body, 1);
+                cg.Children.Add(body);
+
+                StackPanel right = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+                Border sb = new Border { Background = Theme.RadiantDim, BorderBrush = Theme.RadiantBorder, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(5), Padding = new Thickness(7, 2, 7, 2), HorizontalAlignment = System.Windows.HorizontalAlignment.Right, Margin = new Thickness(0, 0, 0, 5) };
+                sb.Child = new TextBlock { Text = (item.Score > 0 ? "+" : "") + item.Score.ToString("0.0"), FontFamily = Theme.Mono, FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = Theme.Radiant };
+                right.Children.Add(sb);
+                int hid = item.Hero.id;
+                string sSide = side;
+                System.Windows.Controls.Button pk = MakeFlatButton("+ В пик", Theme.Surface3, Theme.Text1, Theme.Border, new Thickness(8, 3, 8, 3), new CornerRadius(5), delegate { AddHero(hid, sSide); });
+                pk.FontSize = 10.5;
+                right.Children.Add(pk);
+                Grid.SetColumn(right, 2);
+                cg.Children.Add(right);
+
+                card.Child = cg;
+                Grid.SetColumn(card, i);
+                picks.Children.Add(card);
+            }
+            lastPickHost.Children.Add(picks);
+        }
+
+        // ===== Tab: Overview (no 4-box strip, no extra captions + Lane Breakdown!) =====
+        private void RenderOverviewTab(MatchupAnalysis mu, List<HeroData> rad, List<HeroData> dire)
+        {
+            bool hasRad = rad.Count > 0;
+            bool hasDire = dire.Count > 0;
+            Grid top = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            // 8-axis comparison card
+            Border axCard = MakeCard();
+            StackPanel axSp = new StackPanel();
+            axSp.Children.Add(new TextBlock { Text = "Сравнение сторон драфта", FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 12) });
+            foreach (AxisDef ax in engine.Axes)
+            {
+                double rv = mu.Radiant.Axes[ax.key];
+                double dv = mu.Dire.Axes[ax.key];
+                double rRaw = mu.Radiant.AxesRaw[ax.key];
+                double dRaw = mu.Dire.AxesRaw[ax.key];
+
+                Grid row = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+
+                TextBlock lVal = new TextBlock { Text = hasRad ? rRaw.ToString("0.0") : "–", FontFamily = Theme.Mono, FontSize = 12, Foreground = rv > dv + 3 ? Theme.Radiant : Theme.Text2, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                row.Children.Add(lVal);
+
+                Grid lTrack = new Grid { Height = 8, VerticalAlignment = VerticalAlignment.Center };
+                lTrack.Children.Add(new Border { Background = Theme.Bg, CornerRadius = new CornerRadius(4) });
+                Grid lBarHost = new Grid();
+                lBarHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0, 100 - rv), GridUnitType.Star) });
+                lBarHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.1, rv), GridUnitType.Star) });
+                Border lBar = new Border { Background = Theme.Radiant, CornerRadius = new CornerRadius(4) };
+                Grid.SetColumn(lBar, 1);
+                lBarHost.Children.Add(lBar);
+                if (rv > 0) lTrack.Children.Add(lBarHost);
+                Grid.SetColumn(lTrack, 1);
+                row.Children.Add(lTrack);
+
+                TextBlock lbl = new TextBlock { Text = ax.label, FontSize = 12, Foreground = Theme.Text2, TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(lbl, 2);
+                row.Children.Add(lbl);
+
+                Grid rTrack = new Grid { Height = 8, VerticalAlignment = VerticalAlignment.Center };
+                rTrack.Children.Add(new Border { Background = Theme.Bg, CornerRadius = new CornerRadius(4) });
+                Grid rBarHost = new Grid();
+                rBarHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.1, dv), GridUnitType.Star) });
+                rBarHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0, 100 - dv), GridUnitType.Star) });
+                Border rBar = new Border { Background = Theme.Dire, CornerRadius = new CornerRadius(4) };
+                rBarHost.Children.Add(rBar);
+                if (dv > 0) rTrack.Children.Add(rBarHost);
+                Grid.SetColumn(rTrack, 3);
+                row.Children.Add(rTrack);
+
+                TextBlock rVal = new TextBlock { Text = hasDire ? dRaw.ToString("0.0") : "–", FontFamily = Theme.Mono, FontSize = 12, Foreground = dv > rv + 3 ? Theme.Dire : Theme.Text2, TextAlignment = TextAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+                Grid.SetColumn(rVal, 4);
+                row.Children.Add(rVal);
+
+                axSp.Children.Add(row);
+            }
+            axCard.Child = axSp;
+            Grid.SetColumn(axCard, 0);
+            top.Children.Add(axCard);
+
+            // Timing curve card (NO bottom explanation caption!)
+            Border tmCard = MakeCard();
+            StackPanel tmSp = new StackPanel();
+            DockPanel tmHead = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            tmHead.Children.Add(new TextBlock { Text = "Пики силы по времени", FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1 });
+            StackPanel leg = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            leg.Children.Add(new Border { Width = 14, Height = 2, Background = Theme.Radiant, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+            leg.Children.Add(new TextBlock { Text = "Свет", FontSize = 11.5, Foreground = Theme.Text2, Margin = new Thickness(0, 0, 12, 0) });
+            leg.Children.Add(new Border { Width = 14, Height = 2, Background = Theme.Dire, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+            leg.Children.Add(new TextBlock { Text = "Тьма", FontSize = 11.5, Foreground = Theme.Text2 });
+            DockPanel.SetDock(leg, Dock.Right);
+            tmHead.Children.Add(leg);
+            tmSp.Children.Add(tmHead);
+            tmSp.Children.Add(BuildTimingCanvas(mu.Radiant, mu.Dire));
+            tmCard.Child = tmSp;
+            Grid.SetColumn(tmCard, 2);
+            top.Children.Add(tmCard);
+            tabContent.Children.Add(top);
+
+            // Counterpicks 2-col
+            Grid cGrid = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            cGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            cGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            cGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border radC = BuildCounterCard("Контрпики Света", mu.RadCounters, true);
+            Grid.SetColumn(radC, 0);
+            cGrid.Children.Add(radC);
+
+            Border direC = BuildCounterCard("Контрпики Тьмы", mu.DireCounters, false);
+            Grid.SetColumn(direC, 2);
+            cGrid.Children.Add(direC);
+            tabContent.Children.Add(cGrid);
+
+            // Lanes Breakdown (Top / Mid / Bot)
+            List<LaneMatchup> lanes = engine.AnalyzeLanes(rad, dire, mu.Radiant.PosInfo, mu.Dire.PosInfo);
+            if (lanes.Count > 0)
+            {
+                Border laneCard = MakeCard();
+                laneCard.Margin = new Thickness(0, 0, 0, 14);
+                StackPanel lSp = new StackPanel();
+                lSp.Children.Add(new TextBlock { Text = "Линии", FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 10) });
+                Grid lGrid = new Grid();
+                lGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                lGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+                lGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                lGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+                lGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                for (int i = 0; i < lanes.Count; i++)
+                {
+                    LaneMatchup lm = lanes[i];
+                    SolidColorBrush vColor = lm.Edge >= 1.6 ? Theme.Radiant : (lm.Edge <= -1.6 ? Theme.Dire : Theme.Text2);
+                    Border lb = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(11, 10, 11, 10) };
+                    StackPanel lsp = new StackPanel();
+                    DockPanel lhd = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+                    lhd.Children.Add(new TextBlock { Text = lm.Name, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1 });
+                    TextBlock vt = new TextBlock { Text = lm.Verdict, FontSize = 10.5, FontWeight = FontWeights.Medium, Foreground = vColor, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+                    DockPanel.SetDock(vt, Dock.Right);
+                    lhd.Children.Add(vt);
+                    lsp.Children.Add(lhd);
+
+                    DockPanel vs = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                    StackPanel rAv = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                    foreach (HeroData h in lm.RadHeroes) { rAv.Children.Add(MakeMiniHero(h)); rAv.Children.Add(new Border { Width = 3 }); }
+                    vs.Children.Add(rAv);
+                    StackPanel dAv = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+                    foreach (HeroData h in lm.DireHeroes) { dAv.Children.Add(new Border { Width = 3 }); dAv.Children.Add(MakeMiniHero(h)); }
+                    DockPanel.SetDock(dAv, Dock.Right);
+                    vs.Children.Add(dAv);
+                    lsp.Children.Add(vs);
+
+                    lsp.Children.Add(new TextBlock { Text = lm.Note, FontSize = 11, Foreground = Theme.Text3, TextWrapping = TextWrapping.Wrap });
+                    lb.Child = lsp;
+                    Grid.SetColumn(lb, i * 2);
+                    lGrid.Children.Add(lb);
+                }
+                lSp.Children.Add(lGrid);
+                laneCard.Child = lSp;
+                tabContent.Children.Add(laneCard);
+            }
+
+            // Gameplans
+            if (mu.RadPlan.Count > 0 || mu.DirePlan.Count > 0)
+            {
+                Grid pGrid = new Grid();
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+                pGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                Border radP = BuildPlanCard("План на игру: Свет", mu.RadPlan, Theme.Radiant);
+                Grid.SetColumn(radP, 0);
+                pGrid.Children.Add(radP);
+
+                Border direP = BuildPlanCard("План на игру: Тьма", mu.DirePlan, Theme.Dire);
+                Grid.SetColumn(direP, 2);
+                pGrid.Children.Add(direP);
+                tabContent.Children.Add(pGrid);
+            }
+        }
+
+        private FrameworkElement BuildTimingCanvas(TeamAnalysis rad, TeamAnalysis dire)
+        {
+            double W = 380, H = 175, padL = 32, padR = 14, padT = 16, padB = 28;
+            double iw = W - padL - padR, ih = H - padT - padB;
+            double[] xs = new double[] { padL, padL + iw * 0.5, padL + iw };
+            Func<double, double> ym = v => padT + ih - ((Math.Max(10, Math.Min(100, v)) - 10) / 90.0) * ih;
+
+            Canvas c = new Canvas { Width = W, Height = H };
+            int[] ticks = new int[] { 25, 50, 75, 100 };
+            foreach (int val in ticks)
+            {
+                double y = ym(val);
+                Line ln = new Line { X1 = padL, X2 = W - padR, Y1 = y, Y2 = y, Stroke = Theme.Border, StrokeThickness = 1, StrokeDashArray = new DoubleCollection(new double[] { 3, 3 }) };
+                c.Children.Add(ln);
+                TextBlock tb = new TextBlock { Text = val.ToString(), FontSize = 10, FontFamily = Theme.Mono, Foreground = Theme.Text3 };
+                Canvas.SetLeft(tb, 4);
+                Canvas.SetTop(tb, y - 7);
+                c.Children.Add(tb);
+            }
+
+            string[] lbls = new string[] { "0–20 мин", "20–35 мин", "35+ мин" };
+            for (int i = 0; i < 3; i++)
+            {
+                TextBlock tb = new TextBlock { Text = lbls[i], FontSize = 11, Foreground = Theme.Text2 };
+                Canvas.SetLeft(tb, i == 0 ? xs[i] : (i == 2 ? xs[i] - 46 : xs[i] - 28));
+                Canvas.SetTop(tb, H - 18);
+                c.Children.Add(tb);
+            }
+
+            Action<double[], SolidColorBrush> drawCurve = (vals, brush) =>
+            {
+                System.Windows.Point p0 = new System.Windows.Point(xs[0], ym(vals[0]));
+                System.Windows.Point p1 = new System.Windows.Point(xs[1], ym(vals[1]));
+                System.Windows.Point p2 = new System.Windows.Point(xs[2], ym(vals[2]));
+
+                PathFigure pf = new PathFigure { StartPoint = p0 };
+                pf.Segments.Add(new BezierSegment(new System.Windows.Point((p0.X + p1.X) / 2, p0.Y), new System.Windows.Point((p0.X + p1.X) / 2, p1.Y), p1, true));
+                pf.Segments.Add(new BezierSegment(new System.Windows.Point((p1.X + p2.X) / 2, p1.Y), new System.Windows.Point((p1.X + p2.X) / 2, p2.Y), p2, true));
+                PathGeometry pg = new PathGeometry();
+                pg.Figures.Add(pf);
+                System.Windows.Shapes.Path path = new System.Windows.Shapes.Path { Data = pg, Stroke = brush, StrokeThickness = 2.2 };
+                c.Children.Add(path);
+
+                foreach (System.Windows.Point pt in new System.Windows.Point[] { p0, p1, p2 })
+                {
+                    Ellipse el = new Ellipse { Width = 8, Height = 8, Fill = Theme.Surface1, Stroke = brush, StrokeThickness = 2 };
+                    Canvas.SetLeft(el, pt.X - 4);
+                    Canvas.SetTop(el, pt.Y - 4);
+                    c.Children.Add(el);
+                }
+            };
+
+            drawCurve(new double[] { dire.EarlyTiming, dire.MidTiming, dire.LateTiming }, Theme.Dire);
+            drawCurve(new double[] { rad.EarlyTiming, rad.MidTiming, rad.LateTiming }, Theme.Radiant);
+
+            Viewbox vb = new Viewbox { Child = c, Stretch = Stretch.Uniform, MaxHeight = 185 };
+            return vb;
+        }
+
+        private Border BuildCounterCard(string title, List<CounterEntry> list, bool isRad)
+        {
+            Border card = MakeCard();
+            StackPanel sp = new StackPanel();
+            DockPanel head = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            head.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1 });
+            TextBlock cnt = new TextBlock { Text = list.Count.ToString(), FontFamily = Theme.Mono, FontSize = 12, Foreground = Theme.Text3, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            DockPanel.SetDock(cnt, Dock.Right);
+            head.Children.Add(cnt);
+            sp.Children.Add(head);
+
+            if (list.Count == 0)
+            {
+                sp.Children.Add(new TextBlock { Text = "Явных курируемых контрпиков пока нет.", FontSize = 12, Foreground = Theme.Text3, Margin = new Thickness(0, 4, 0, 4) });
+            }
+            else
+            {
+                foreach (CounterEntry ce in list.Take(5))
+                {
+                    Border row = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10), Margin = new Thickness(0, 0, 0, 7) };
+                    StackPanel rp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                    HeroData fH, tH;
+                    engine.HeroByName.TryGetValue(ce.from, out fH);
+                    engine.HeroByName.TryGetValue(ce.to, out tH);
+                    rp.Children.Add(MakeMiniHero(fH));
+                    rp.Children.Add(new TextBlock { Text = "→", Foreground = Theme.Text3, FontSize = 12, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+                    rp.Children.Add(MakeMiniHero(tH));
+                    StackPanel txt = new StackPanel { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    TextBlock hd = new TextBlock { FontSize = 12, FontWeight = FontWeights.Medium };
+                    hd.Inlines.Add(new System.Windows.Documents.Run(ce.from) { Foreground = isRad ? Theme.Radiant : Theme.Dire });
+                    hd.Inlines.Add(new System.Windows.Documents.Run(" против " + ce.to) { Foreground = Theme.Text1 });
+                    txt.Children.Add(hd);
+                    txt.Children.Add(new TextBlock { Text = ce.reason, FontSize = 11.5, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 300 });
+                    rp.Children.Add(txt);
+                    row.Child = rp;
+                    sp.Children.Add(row);
+                }
+            }
+            card.Child = sp;
+            return card;
+        }
+
+        private Border BuildPlanCard(string title, List<string> pts, SolidColorBrush dotColor)
+        {
+            Border card = MakeCard();
+            StackPanel sp = new StackPanel();
+            sp.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 10) });
+            foreach (string pt in pts)
+            {
+                Border row = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(0, 0, 0, 6) };
+                StackPanel rp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                rp.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = dotColor, Margin = new Thickness(0, 5, 9, 0), VerticalAlignment = VerticalAlignment.Top });
+                rp.Children.Add(new TextBlock { Text = pt, FontSize = 12, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 360 });
+                row.Child = rp;
+                sp.Children.Add(row);
+            }
+            card.Child = sp;
+            return card;
+        }
+
+        // ===== Tab: Recommendations (no numbers in parens, no right-side text, no OpenDota lines!) =====
+        private void RenderRecommendTab()
+        {
+            string side = viewSide;
+            string opp = side == "radiant" ? "dire" : "radiant";
+            List<HeroData> ally = GetTeamHeroes(side);
+            List<HeroData> enemy = GetTeamHeroes(opp);
+            Dictionary<int, int> aRoles = side == "radiant" ? radRoles : direRoles;
+            bool isLpSide = (radiantIds.Count == 4 && direIds.Count == 4) || (side == "radiant" && radiantIds.Count == 4 && direIds.Count == 5) || (side == "dire" && direIds.Count == 4 && radiantIds.Count == 5);
+            HashSet<int> pf = (poolOnly && myPool.Count > 0) ? myPool : null;
+            RecommendationSet recs = engine.RecommendHeroes(ally, enemy, roleFilter, aRoles, isLpSide && roleFilter > 0, 10, pf);
+            bool isFull = ally.Count >= 5;
+
+            DockPanel fRow = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
+            StackPanel chips = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            string[][] filters = new string[][] {
+                new string[] { "0", "Все позиции" },
+                new string[] { "1", "Керри" },
+                new string[] { "2", "Мид" },
+                new string[] { "3", "Оффлейн" },
+                new string[] { "4", "Четверка" },
+                new string[] { "5", "Пятерка" }
+            };
+            foreach (string[] f in filters)
+            {
+                int rf = int.Parse(f[0]);
+                bool act = rf == roleFilter;
+                System.Windows.Controls.Button cb = MakeFlatButton(
+                    f[1],
+                    act ? Theme.AccentDim : Theme.Surface2,
+                    act ? Theme.Text1 : Theme.Text2,
+                    act ? Theme.Accent : Theme.Border,
+                    new Thickness(12, 6, 12, 6),
+                    new CornerRadius(6),
+                    delegate { roleFilter = rf; RefreshAnalysisAndArena(); });
+                cb.FontSize = 12;
+                cb.FontWeight = FontWeights.Medium;
+                cb.Margin = new Thickness(0, 0, 5, 0);
+                chips.Children.Add(cb);
+            }
+            fRow.Children.Add(chips);
+
+            // Personal Hero Pool toggle chip (right-click heroes in picker to add/remove)
+            System.Windows.Controls.Button poolBtn = MakeFlatButton(
+                myPool.Count > 0 ? ("Мой пул (" + myPool.Count + ")") : "Мой пул (ПКМ)",
+                poolOnly ? Theme.AccentDim : Theme.Surface2,
+                poolOnly ? Theme.Accent : Theme.Text2,
+                poolOnly ? Theme.Accent : Theme.Border,
+                new Thickness(10, 5, 10, 5),
+                new CornerRadius(6),
+                delegate
+                {
+                    if (myPool.Count == 0) { ShowToast("Нажмите ПКМ по героям слева, чтобы добавить их в пул"); return; }
+                    poolOnly = !poolOnly;
+                    SaveState();
+                    RefreshAnalysisAndArena();
+                });
+            poolBtn.FontSize = 11.5;
+            poolBtn.Margin = new Thickness(6, 0, 0, 0);
+            DockPanel.SetDock(poolBtn, Dock.Right);
+            fRow.Children.Add(poolBtn);
+
+            if (isLpSide)
+            {
+                int emptyRole = side == "radiant" ? radEmptyRole : direEmptyRole;
+                LastPickRoleMeta lpMeta = engine.PickLastPickRole(engine.AssignPositions(ally, aRoles), lastPickRoleOverride, emptyRole);
+                if (roleFilter != lpMeta.Role)
+                {
+                    System.Windows.Controls.Button hint = MakeFlatButton("Ластпик: " + lpMeta.Label + " →", Theme.Transparent, Theme.Accent, Theme.Transparent, new Thickness(6, 4, 6, 4), new CornerRadius(4), delegate { roleFilter = lpMeta.Role; RefreshAnalysisAndArena(); });
+                    hint.FontSize = 12;
+                    DockPanel.SetDock(hint, Dock.Right);
+                    fRow.Children.Add(hint);
+                }
+            }
+            tabContent.Children.Add(fRow);
+
+            Grid g2 = new Grid();
+            g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border goodCard = BuildRecColumn("Хорошо подойдут", recs.Good, true, isFull, side);
+            Grid.SetColumn(goodCard, 0);
+            g2.Children.Add(goodCard);
+
+            Border badCard = BuildRecColumn("Плохо подойдут", recs.Bad, false, isFull, side);
+            Grid.SetColumn(badCard, 2);
+            g2.Children.Add(badCard);
+
+            tabContent.Children.Add(g2);
+        }
+
+        private Border BuildRecColumn(string title, List<HeroRecommendation> list, bool isGood, bool isFull, string side)
+        {
+            Border card = MakeCard();
+            StackPanel sp = new StackPanel();
+            sp.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 12) });
+
+            foreach (HeroRecommendation item in list)
+            {
+                Border row = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(11), Margin = new Thickness(0, 0, 0, 8) };
+                Grid rg = new Grid();
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                Border pBox = new Border { Width = 72, Height = 42, CornerRadius = new CornerRadius(6), ClipToBounds = true, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Top };
+                System.Windows.Controls.Image im = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
+                BindHeroImage(im, item.Hero, false);
+                pBox.Child = im;
+                rg.Children.Add(pBox);
+
+                StackPanel mid = new StackPanel { Margin = new Thickness(8, 0, 8, 0) };
+                StackPanel topLine = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                topLine.Children.Add(new TextBlock { Text = item.Hero.name, FontSize = 13, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 7, 0) });
+                List<int> pList = new List<int>(item.Profile.pos);
+                if (roleFilter >= 1 && roleFilter <= 5) pList = pList.OrderBy(p => p == roleFilter ? 0 : 1).ToList();
+                string posTxt = string.Join(", ", pList.Take(3).Select(p => engine.GetPosLabel(p)).ToArray());
+                topLine.Children.Add(new TextBlock { Text = string.Format("{0} • WR {1:0.0}%", posTxt, item.Wr), FontSize = 10.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center });
+                mid.Children.Add(topLine);
+
+                List<ReasonEntry> reasons = isGood ? item.GoodReasons : item.BadReasons;
+                if (reasons.Count > 0)
+                {
+                    foreach (ReasonEntry r in reasons)
+                    {
+                        StackPanel rp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0) };
+                        SolidColorBrush dc = r.Type == "synergy" ? Theme.Accent : (isGood ? Theme.Radiant : Theme.Dire);
+                        rp.Children.Add(new Ellipse { Width = 5, Height = 5, Fill = dc, Margin = new Thickness(0, 5, 6, 0), VerticalAlignment = VerticalAlignment.Top });
+                        rp.Children.Add(new TextBlock { Text = r.Text, FontSize = 11.5, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 280 });
+                        mid.Children.Add(rp);
+                    }
+                }
+                else
+                {
+                    string fb = isGood
+                        ? string.Format("Хороший мета-винрейт ({0:0.0}%) и нейтральная посадка в драфт.", item.Wr)
+                        : string.Format("Низкий винрейт в патче ({0:0.0}%) или слабое соответствие драфту.", item.Wr);
+                    StackPanel rp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0) };
+                    rp.Children.Add(new Ellipse { Width = 5, Height = 5, Fill = isGood ? Theme.Radiant : Theme.Dire, Margin = new Thickness(0, 5, 6, 0), VerticalAlignment = VerticalAlignment.Top });
+                    rp.Children.Add(new TextBlock { Text = fb, FontSize = 11.5, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 280 });
+                    mid.Children.Add(rp);
+                }
+                Grid.SetColumn(mid, 1);
+                rg.Children.Add(mid);
+
+                StackPanel rt = new StackPanel { HorizontalAlignment = System.Windows.HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top };
+                Border badge = new Border
+                {
+                    Background = isGood ? Theme.RadiantDim : Theme.DireDim,
+                    BorderBrush = isGood ? Theme.RadiantBorder : Theme.DireBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(7, 2, 7, 2),
+                    HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+                };
+                badge.Child = new TextBlock { Text = (item.Score > 0 ? "+" : "") + item.Score.ToString("0.0"), FontFamily = Theme.Mono, FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = isGood ? Theme.Radiant : Theme.Dire };
+                rt.Children.Add(badge);
+                if (!isFull)
+                {
+                    int hid = item.Hero.id;
+                    System.Windows.Controls.Button pk = MakeFlatButton("+ В пик", Theme.Surface2, Theme.Text1, Theme.Border, new Thickness(8, 3, 8, 3), new CornerRadius(5), delegate { AddHero(hid, side); });
+                    pk.FontSize = 10.5;
+                    pk.Margin = new Thickness(0, 6, 0, 0);
+                    rt.Children.Add(pk);
+                }
+                Grid.SetColumn(rt, 2);
+                rg.Children.Add(rt);
+
+                row.Child = rg;
+                sp.Children.Add(row);
+            }
+
+            card.Child = sp;
+            return card;
+        }
+
+        // ===== Tab: Strengths & Weaknesses (clean, compact, no Balance label, red ! for missing roles) =====
+        private void RenderStrengthsTab(MatchupAnalysis mu)
+        {
+            Grid g2 = new Grid();
+            g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border rCol = BuildStrengthColumn("Свет (Radiant)", Theme.Radiant, mu.Radiant);
+            Grid.SetColumn(rCol, 0);
+            g2.Children.Add(rCol);
+
+            Border dCol = BuildStrengthColumn("Тьма (Dire)", Theme.Dire, mu.Dire);
+            Grid.SetColumn(dCol, 2);
+            g2.Children.Add(dCol);
+
+            tabContent.Children.Add(g2);
+        }
+
+        private Border BuildStrengthColumn(string title, SolidColorBrush dotColor, TeamAnalysis ta)
+        {
+            Border card = MakeCard();
+            card.VerticalAlignment = VerticalAlignment.Top;
+            StackPanel sp = new StackPanel();
+
+            StackPanel head = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            head.Children.Add(new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(2), Background = dotColor, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
+            head.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1 });
+            sp.Children.Add(head);
+
+            if (ta.Count == 0)
+            {
+                sp.Children.Add(new TextBlock { Text = "Добавьте героев, чтобы увидеть разбор драфта.", FontSize = 12, Foreground = Theme.Text3 });
+                card.Child = sp;
+                return card;
+            }
+
+            // Inline role coverage (covered green, missing neutral gray + small red !)
+            WrapPanel rolesWp = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+            for (int p = 1; p <= 5; p++)
+            {
+                bool cov = ta.PosInfo.Covered.Contains(p);
+                StackPanel rSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 12, 4), ToolTip = cov ? "Роль закрыта" : "Роль не закрыта" };
+                rSp.Children.Add(new TextBlock { Text = p + " " + engine.GetPosLabel(p), FontSize = 12, Foreground = cov ? Theme.Radiant : Theme.Text2 });
+                if (!cov)
+                    rSp.Children.Add(new TextBlock { Text = "!", FontSize = 12, FontWeight = FontWeights.Bold, Foreground = Theme.Dire, Margin = new Thickness(3, 0, 0, 0) });
+                rolesWp.Children.Add(rSp);
+            }
+            sp.Children.Add(rolesWp);
+
+            Func<string, int> lRank = l => l == "high" ? 0 : (l == "mid" ? 1 : 2);
+            List<InsightItem> topS = ta.Strengths.OrderBy(x => lRank(x.Level)).Take(4).ToList();
+            List<InsightItem> topW = ta.Weaknesses.OrderBy(x => lRank(x.Level)).Take(4).ToList();
+            List<SynergyEntry> topSyn = ta.Synergies.Take(3).ToList();
+
+            sp.Children.Add(BuildInsightSection("Сильные стороны", topS, Theme.Radiant, "Добавьте больше героев для оценки."));
+            sp.Children.Add(BuildInsightSection("Слабые стороны", topW, Theme.Dire, "Критичных пробелов не найдено."));
+
+            // Synergies
+            Border synWrap = new Border { BorderBrush = Theme.Border, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(0, 12, 0, 0), Margin = new Thickness(0, 12, 0, 0) };
+            StackPanel synSp = new StackPanel();
+            DockPanel synHead = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            synHead.Children.Add(new TextBlock { Text = "Синергии", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text2 });
+            TextBlock sc = new TextBlock { Text = topSyn.Count.ToString(), FontSize = 11, FontFamily = Theme.Mono, Foreground = Theme.Text3, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            DockPanel.SetDock(sc, Dock.Right);
+            synHead.Children.Add(sc);
+            synSp.Children.Add(synHead);
+            if (topSyn.Count == 0)
+            {
+                synSp.Children.Add(new TextBlock { Text = "Явных комбо внутри команды нет.", FontSize = 12, Foreground = Theme.Text3 });
+            }
+            else
+            {
+                foreach (SynergyEntry s in topSyn)
+                {
+                    StackPanel row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+                    HeroData ha, hb;
+                    engine.HeroByName.TryGetValue(s.a, out ha);
+                    engine.HeroByName.TryGetValue(s.b, out hb);
+                    row.Children.Add(MakeMiniHero(ha));
+                    Border gap = new Border { Width = 3 };
+                    row.Children.Add(gap);
+                    row.Children.Add(MakeMiniHero(hb));
+                    StackPanel stxt = new StackPanel { Margin = new Thickness(9, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    stxt.Children.Add(new TextBlock { Text = s.a + " + " + s.b, FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text1 });
+                    stxt.Children.Add(new TextBlock { Text = s.reason, FontSize = 11, Foreground = Theme.Text3, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 280 });
+                    row.Children.Add(stxt);
+                    synSp.Children.Add(row);
+                }
+            }
+            synWrap.Child = synSp;
+            sp.Children.Add(synWrap);
+
+            card.Child = sp;
+            return card;
+        }
+
+        private Border BuildInsightSection(string label, List<InsightItem> items, SolidColorBrush dotColor, string emptyMsg)
+        {
+            Border wrap = new Border { BorderBrush = Theme.Border, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(0, 12, 0, 0), Margin = new Thickness(0, 10, 0, 0) };
+            StackPanel sp = new StackPanel();
+            DockPanel hd = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            hd.Children.Add(new TextBlock { Text = label, FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text2 });
+            TextBlock cnt = new TextBlock { Text = items.Count.ToString(), FontSize = 11, FontFamily = Theme.Mono, Foreground = Theme.Text3, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+            DockPanel.SetDock(cnt, Dock.Right);
+            hd.Children.Add(cnt);
+            sp.Children.Add(hd);
+
+            if (items.Count == 0)
+            {
+                sp.Children.Add(new TextBlock { Text = emptyMsg, FontSize = 12, Foreground = Theme.Text3 });
+            }
+            else
+            {
+                foreach (InsightItem it in items)
+                {
+                    StackPanel row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 9) };
+                    row.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = dotColor, Margin = new Thickness(0, 5, 10, 0), VerticalAlignment = VerticalAlignment.Top });
+                    StackPanel body = new StackPanel();
+                    TextBlock t = new TextBlock { Text = it.Title, FontSize = 12.5, FontWeight = FontWeights.Medium, Foreground = Theme.Text1 };
+                    body.Children.Add(t);
+                    body.Children.Add(new TextBlock { Text = it.Detail, FontSize = 11.5, Foreground = Theme.Text3, TextWrapping = TextWrapping.Wrap, MaxWidth = 370, Margin = new Thickness(0, 1, 0, 0) });
+                    row.Children.Add(body);
+                    sp.Children.Add(row);
+                }
+            }
+            wrap.Child = sp;
+            return wrap;
+        }
+
+        // ===== Tab: Items (NO item prices!) =====
+        private void RenderItemsTab()
+        {
+            string side = viewSide;
+            string opp = side == "radiant" ? "dire" : "radiant";
+            List<HeroData> enemies = GetTeamHeroes(opp);
+            string sideGen = side == "radiant" ? "Света" : "Тьмы";
+            string oppGen = opp == "radiant" ? "Света" : "Тьмы";
+
+            if (enemies.Count == 0)
+            {
+                Border empty = new Border { BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(32) };
+                empty.Child = new TextBlock { Text = "Добавьте героев в команду " + oppGen + ", чтобы получить советы по предметам для " + sideGen + ".", FontSize = 13, Foreground = Theme.Text3, TextAlignment = TextAlignment.Center };
+                tabContent.Children.Add(empty);
+                return;
+            }
+
+            ItemAdvice advice = engine.GetItemAdvice(enemies);
+
+            // Team items card
+            Border tCard = MakeCard();
+            tCard.Margin = new Thickness(0, 0, 0, 14);
+            StackPanel tSp = new StackPanel();
+            tSp.Children.Add(new TextBlock { Text = "Приоритетные командные предметы для " + sideGen, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 12) });
+            if (advice.TeamItems.Count == 0)
+            {
+                tSp.Children.Add(new TextBlock { Text = "Добавьте больше героев противника для сводных рекомендаций на команду.", FontSize = 12, Foreground = Theme.Text3 });
+            }
+            else
+            {
+                WrapPanel wp = new WrapPanel();
+                foreach (TeamItemEntry ti in advice.TeamItems)
+                {
+                    Border ic = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10), Margin = new Thickness(0, 0, 10, 10), Width = 228 };
+                    StackPanel row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                    row.Children.Add(MakeItemIcon(ti.Item, 48, 35));
+                    StackPanel info = new StackPanel { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    info.Children.Add(new TextBlock { Text = ti.Item.name, FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 148 });
+                    info.Children.Add(new TextBlock { Text = "Против: " + string.Join(", ", ti.Against.ToArray()), FontSize = 11, Foreground = Theme.Text3, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 148, Margin = new Thickness(0, 2, 0, 0) });
+                    row.Children.Add(info);
+                    ic.Child = row;
+                    wp.Children.Add(ic);
+                }
+                tSp.Children.Add(wp);
+            }
+            tCard.Child = tSp;
+            tabContent.Children.Add(tCard);
+
+            // Per-enemy counter items
+            foreach (EnemyItemBlock blk in advice.PerHero)
+            {
+                Border eCard = MakeCard();
+                eCard.Margin = new Thickness(0, 0, 0, 12);
+                StackPanel eSp = new StackPanel();
+
+                DockPanel eh = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+                StackPanel eLeft = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                Border ep = new Border { Width = 68, Height = 38, CornerRadius = new CornerRadius(6), ClipToBounds = true, BorderBrush = Theme.Border, BorderThickness = new Thickness(1) };
+                System.Windows.Controls.Image im = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
+                BindHeroImage(im, blk.Enemy, false);
+                ep.Child = im;
+                eLeft.Children.Add(ep);
+                StackPanel eNameSp = new StackPanel { Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                eNameSp.Children.Add(new TextBlock { Text = "Против " + blk.Enemy.name, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1 });
+                eNameSp.Children.Add(new TextBlock { Text = "Рекомендуемые контр-предметы", FontSize = 11.5, Foreground = Theme.Text3 });
+                eLeft.Children.Add(eNameSp);
+                eh.Children.Add(eLeft);
+
+                StackPanel tTags = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+                foreach (string th in blk.Threats)
+                {
+                    Border tb = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(6, 0, 0, 0) };
+                    tb.Child = new TextBlock { Text = th, FontSize = 11, Foreground = Theme.Text2 };
+                    tTags.Children.Add(tb);
+                }
+                DockPanel.SetDock(tTags, Dock.Right);
+                eh.Children.Add(tTags);
+                eSp.Children.Add(eh);
+
+                WrapPanel iwp = new WrapPanel();
+                foreach (CounterItemEntry ci in blk.Items)
+                {
+                    Border rCard = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10), Margin = new Thickness(0, 0, 8, 8), Width = 285 };
+                    StackPanel row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                    row.Children.Add(MakeItemIcon(ci.Item, 44, 32));
+                    StackPanel body = new StackPanel { Margin = new Thickness(10, 0, 0, 0) };
+                    StackPanel topL = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                    topL.Children.Add(new TextBlock { Text = ci.Item.name, FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 6, 0) });
+                    string pLbl = ci.Prio == "must" ? "Обязательно" : (ci.Prio == "team" ? "На команду" : "Ситуативно");
+                    Border pBadge = new Border
+                    {
+                        Background = ci.Prio == "must" ? Theme.AccentDim : (ci.Prio == "team" ? Theme.RadiantDim : Theme.Surface2),
+                        BorderBrush = ci.Prio == "must" ? Theme.AccentBorder : (ci.Prio == "team" ? Theme.RadiantBorder : Theme.Border),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(5, 1, 5, 1)
+                    };
+                    pBadge.Child = new TextBlock { Text = pLbl, FontSize = 9.5, Foreground = ci.Prio == "must" ? Theme.Accent : (ci.Prio == "team" ? Theme.Radiant : Theme.Text2) };
+                    topL.Children.Add(pBadge);
+                    body.Children.Add(topL);
+                    body.Children.Add(new TextBlock { Text = ci.Why, FontSize = 11, Foreground = Theme.Text2, TextWrapping = TextWrapping.Wrap, MaxWidth = 205, Margin = new Thickness(0, 3, 0, 0) });
+                    body.Children.Add(new TextBlock { Text = "Кто собирает: " + ci.Who, FontSize = 10, Foreground = Theme.Text3, Margin = new Thickness(0, 2, 0, 0) });
+                    row.Children.Add(body);
+                    rCard.Child = row;
+                    iwp.Children.Add(rCard);
+                }
+                eSp.Children.Add(iwp);
+                eCard.Child = eSp;
+                tabContent.Children.Add(eCard);
+            }
+        }
+
+        private Border MakeCard()
+        {
+            return new Border
+            {
+                Background = Theme.Surface2,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(15)
+            };
+        }
+
+        private Border MakeMiniHero(HeroData h)
+        {
+            Border b = new Border { Width = 36, Height = 22, CornerRadius = new CornerRadius(3), ClipToBounds = true, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), Background = Theme.Bg, VerticalAlignment = VerticalAlignment.Center };
+            if (h != null)
+            {
+                System.Windows.Controls.Image im = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.Linear);
+                BindHeroImage(im, h, false);
+                b.Child = im;
+            }
+            return b;
+        }
+
+        private Border MakeItemIcon(ItemData item, double w, double h)
+        {
+            Border b = new Border { Width = w, Height = h, CornerRadius = new CornerRadius(4), ClipToBounds = true, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), Background = Theme.Surface2, VerticalAlignment = VerticalAlignment.Top };
+            if (item != null)
+            {
+                System.Windows.Controls.Image im = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.Linear);
+                BindItemImage(im, item);
+                b.Child = im;
+            }
+            return b;
+        }
+    }
+
+    static class Program
+    {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            try { SetProcessDPIAware(); } catch { }
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls; } catch { }
+
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            if (!File.Exists(System.IO.Path.Combine(baseDir, "index.html")))
+            {
+                try
+                {
+                    DirectoryInfo p = Directory.GetParent(baseDir.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar));
+                    if (p != null && File.Exists(System.IO.Path.Combine(p.FullName, "index.html"))) baseDir = p.FullName;
+                }
+                catch { }
+            }
+
+            foreach (string a in args)
+            {
+                if (string.Equals(a, "--selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    DraftEngine eng = new DraftEngine(baseDir);
+                    HeroMatcher m = new HeroMatcher();
+                    m.LoadTemplates(eng.Heroes, System.IO.Path.Combine(baseDir, "templates"));
+                    Console.WriteLine(string.Format("Native selftest: heroes={0} items={1} templates={2} alt={3}", eng.Heroes.Count, eng.Items.Count, m.Count, m.AltCount));
+                    return (eng.Heroes.Count >= 120 && m.Count >= 170) ? 0 : 1;
+                }
+            }
+
+            bool createdNew;
+            using (Mutex mx = new Mutex(true, "kiruyhadraft_Native_Mutex", out createdNew))
+            {
+                if (!createdNew) return 0;
+                System.Windows.Application app = new System.Windows.Application();
+                app.Run(new MainWindow(baseDir));
+            }
+            return 0;
+        }
+    }
+}

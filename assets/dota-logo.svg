@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <mask id="dota-cutout">
+      <rect width="64" height="64" fill="#fff"/>
+      <!-- Diagonal river slash -->
+      <path d="M13 15 L19 12 L50 44 L47 50 Z" fill="#000"/>
+      <!-- Radiant base (bottom-left) -->
+      <path d="M14 40 L26 50 L14 52 Z" fill="#000"/>
+      <!-- Dire base (top-right) -->
+      <path d="M50 24 L38 14 L50 12 Z" fill="#000"/>
+    </mask>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#c23c2a" mask="url(#dota-cutout)"/>
+</svg>

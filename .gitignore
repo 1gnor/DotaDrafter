@@ -1,0 +1,16 @@
+# Built binaries & local artifacts
+*.exe
+*.dll
+*.pdb
+*.tmp
+calibration.json
+state.json
+matchups.json
+hero_wr_cache.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+*.user
