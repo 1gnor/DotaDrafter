@@ -1197,7 +1197,7 @@ namespace KiruyhaDraft
             };
         }
 
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.4";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
 
