@@ -28,10 +28,27 @@ jobs:
           $p = Start-Process -FilePath ".\DotaDrafter.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Selftest failed with exit code $($p.ExitCode)" }
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: demparser/go.mod
+
+      - name: Build demparser.exe
+        shell: powershell
+        run: |
+          Push-Location demparser
+          $env:CGO_ENABLED = "0"
+          go build -ldflags="-s -w" -o ..\demparser.exe .
+          if ($LASTEXITCODE -ne 0) { throw "demparser build failed!" }
+          Pop-Location
+          if (-not (Test-Path "demparser.exe")) { throw "demparser.exe missing!" }
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: DotaDrafter.exe
+          files: |
+            DotaDrafter.exe
+            demparser.exe
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
