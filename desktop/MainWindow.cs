@@ -59,6 +59,27 @@ namespace KiruyhaDraft
             b.Freeze();
             return b;
         }
+
+        public static Style CreateDarkScrollBarStyle()
+        {
+            string sbXaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>" +
+                "<Setter Property='Width' Value='7'/>" +
+                "<Setter Property='MinWidth' Value='7'/>" +
+                "<Setter Property='Background' Value='Transparent'/>" +
+                "<Setter Property='Template'><Setter.Value>" +
+                "<ControlTemplate TargetType='ScrollBar'>" +
+                "<Grid Background='Transparent'>" +
+                "<Track x:Name='PART_Track' IsDirectionReversed='True'>" +
+                "<Track.Thumb><Thumb>" +
+                "<Thumb.Template><ControlTemplate TargetType='Thumb'>" +
+                "<Border Background='#242933' CornerRadius='3' Margin='1,0'/>" +
+                "</ControlTemplate></Thumb.Template>" +
+                "</Thumb></Track.Thumb>" +
+                "</Track></Grid></ControlTemplate></Setter.Value></Setter></Style>";
+            return (Style)System.Windows.Markup.XamlReader.Parse(sbXaml);
+        }
     }
 
     public class ImageCache
@@ -158,6 +179,29 @@ namespace KiruyhaDraft
                 }
             }
             QueueDownload(key, item.img);
+            return null;
+        }
+
+        public BitmapSource GetUrlImage(string key, string url)
+        {
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(url)) return null;
+            lock (lk)
+            {
+                BitmapSource src;
+                if (mem.TryGetValue(key, out src)) return src;
+                if (failed.Contains(key)) return null;
+            }
+            string disk = KeyToFile(key);
+            if (File.Exists(disk))
+            {
+                BitmapSource loaded = LoadFromFile(disk);
+                if (loaded != null)
+                {
+                    lock (lk) { mem[key] = loaded; }
+                    return loaded;
+                }
+            }
+            QueueDownload(key, url);
             return null;
         }
 
@@ -330,6 +374,10 @@ namespace KiruyhaDraft
         public string mySide = "radiant";
         public string viewSide = "radiant";
         public bool poolOnly = false;
+        public double overlayLeft = -1;
+        public double overlayTop = -1;
+        public double overlayWidth = 680;
+        public string settingsUpdatedAt = "";
     }
 
     // ===== Floating War-Room Draft Overlay (always-on-top, draggable, never steals focus from Dota 2!) =====
@@ -340,15 +388,17 @@ namespace KiruyhaDraft
         private ImageCache imgCache;
         private DraftEngine engine;
         private Action onCloseRequest;
+        private Action onBoundsChanged;
 
-        public MiniOverlayWindow(DraftEngine eng, ImageCache ic, Action onClose)
+        public MiniOverlayWindow(DraftEngine eng, ImageCache ic, Action onClose, Action onMoved, double savedLeft, double savedTop, double savedWidth)
         {
             engine = eng;
             imgCache = ic;
             onCloseRequest = onClose;
+            onBoundsChanged = onMoved;
 
             Title = "DotaDrafter mini";
-            Width = 680;
+            Width = (savedWidth >= 420 && savedWidth <= 1400) ? savedWidth : 680;
             SizeToContent = SizeToContent.Height;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -357,8 +407,16 @@ namespace KiruyhaDraft
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
-            Left = Math.Max(20, (SystemParameters.WorkArea.Width - Width) / 2.0);
-            Top = 76;
+            if (savedLeft >= -200 && savedTop >= -50)
+            {
+                Left = savedLeft;
+                Top = savedTop;
+            }
+            else
+            {
+                Left = Math.Max(20, (SystemParameters.WorkArea.Width - Width) / 2.0);
+                Top = 76;
+            }
 
             Border outer = new Border
             {
@@ -373,6 +431,7 @@ namespace KiruyhaDraft
                 if (e.ButtonState == MouseButtonState.Pressed)
                 {
                     try { DragMove(); } catch { }
+                    if (onBoundsChanged != null) onBoundsChanged();
                 }
             };
 
@@ -978,7 +1037,7 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        public const string AppVersion = "1.2.1";
+        public const string AppVersion = "1.3";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
 
@@ -1015,6 +1074,10 @@ namespace KiruyhaDraft
         private HashSet<int> myPool = new HashSet<int>();
         private bool poolOnly = false;
         private string mySide = "radiant";
+        private double overlayLeft = -1;
+        private double overlayTop = -1;
+        private double overlayWidth = 680;
+        private string settingsUpdatedAt = "";
         private bool manualSideLock = false;
         private int radEmptyRole = 0;
         private int direEmptyRole = 0;
@@ -1205,24 +1268,7 @@ namespace KiruyhaDraft
 
         private void BuildStyles()
         {
-            string sbXaml =
-                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
-                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>" +
-                "<Setter Property='Width' Value='7'/>" +
-                "<Setter Property='MinWidth' Value='7'/>" +
-                "<Setter Property='Background' Value='Transparent'/>" +
-                "<Setter Property='Template'><Setter.Value>" +
-                "<ControlTemplate TargetType='ScrollBar'>" +
-                "<Grid Background='Transparent'>" +
-                "<Track x:Name='PART_Track' IsDirectionReversed='True'>" +
-                "<Track.Thumb><Thumb>" +
-                "<Thumb.Template><ControlTemplate TargetType='Thumb'>" +
-                "<Border Background='#242933' CornerRadius='3' Margin='1,0'/>" +
-                "</ControlTemplate></Thumb.Template>" +
-                "</Thumb></Track.Thumb>" +
-                "</Track></Grid></ControlTemplate></Setter.Value></Setter></Style>";
-            Style sbStyle = (Style)System.Windows.Markup.XamlReader.Parse(sbXaml);
-            Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), sbStyle);
+            Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), Theme.CreateDarkScrollBarStyle());
         }
 
         private void InitTrayAndTimers()
@@ -1409,7 +1455,24 @@ namespace KiruyhaDraft
         {
             if (overlayWin == null)
             {
-                overlayWin = new MiniOverlayWindow(engine, imgCache, delegate { ToggleOverlay(); });
+                overlayWin = new MiniOverlayWindow(
+                    engine,
+                    imgCache,
+                    delegate { ToggleOverlay(); },
+                    delegate
+                    {
+                        if (overlayWin != null)
+                        {
+                            overlayLeft = overlayWin.Left;
+                            overlayTop = overlayWin.Top;
+                            overlayWidth = overlayWin.Width;
+                            settingsUpdatedAt = DateTime.UtcNow.ToString("o");
+                            SaveState(true);
+                        }
+                    },
+                    overlayLeft,
+                    overlayTop,
+                    overlayWidth);
                 overlayWin.Show();
                 overlayToggleBtn.Background = Theme.AccentDim;
                 overlayToggleBtn.BorderBrush = Theme.Accent;
@@ -1822,6 +1885,10 @@ namespace KiruyhaDraft
                 if (st.mySide == "radiant" || st.mySide == "dire") mySide = st.mySide;
                 myPool = new HashSet<int>((st.myPool ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)));
                 poolOnly = st.poolOnly && myPool.Count > 0;
+                overlayLeft = st.overlayLeft;
+                overlayTop = st.overlayTop;
+                overlayWidth = (st.overlayWidth >= 420 && st.overlayWidth <= 1400) ? st.overlayWidth : 680;
+                settingsUpdatedAt = st.settingsUpdatedAt ?? "";
             }
             catch { }
         }
@@ -1844,6 +1911,10 @@ namespace KiruyhaDraft
                 st.mySide = mySide;
                 st.poolOnly = poolOnly;
                 st.viewSide = viewSide;
+                st.overlayLeft = overlayLeft;
+                st.overlayTop = overlayTop;
+                st.overlayWidth = overlayWidth;
+                st.settingsUpdatedAt = settingsUpdatedAt;
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 File.WriteAllText(statePath, js.Serialize(st), new UTF8Encoding(false));
             }
@@ -1876,6 +1947,12 @@ namespace KiruyhaDraft
                 SlotGap = cal.SlotGap,
                 MinConf = cal.MinConf
             };
+            s.overlay = new CloudOverlayData
+            {
+                left = overlayLeft,
+                top = overlayTop,
+                width = overlayWidth
+            };
             return s;
         }
 
@@ -1885,6 +1962,7 @@ namespace KiruyhaDraft
             {
                 SyncedSettings s = BuildSyncedSettings();
                 s.appVersion = "";
+                s.updatedAt = "";
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 return js.Serialize(s);
             }
@@ -1895,6 +1973,7 @@ namespace KiruyhaDraft
         {
             if (discordSession == null || !CloudSyncService.IsCloudApiConfigured() || cloudPushTimer == null) return;
             if (ComputeCloudSettingsSig() == lastCloudSettingsSig) return;
+            settingsUpdatedAt = DateTime.UtcNow.ToString("o");
             cloudPushTimer.Stop();
             cloudPushTimer.Start();
         }
@@ -1925,12 +2004,29 @@ namespace KiruyhaDraft
             }
             cal.Save(calPath);
 
+            if (s.overlay != null && s.overlay.width >= 420 && s.overlay.width <= 1400)
+            {
+                overlayLeft = s.overlay.left;
+                overlayTop = s.overlay.top;
+                overlayWidth = s.overlay.width;
+                if (overlayWin != null)
+                {
+                    overlayWin.Width = overlayWidth;
+                    if (overlayLeft >= -200 && overlayTop >= -50)
+                    {
+                        overlayWin.Left = overlayLeft;
+                        overlayWin.Top = overlayTop;
+                    }
+                }
+            }
+
             if (s.myPool != null)
             {
                 myPool = new HashSet<int>(s.myPool.Where(id => engine.HeroById.ContainsKey(id)));
             }
             if (s.mySide == "radiant" || s.mySide == "dire") mySide = s.mySide;
             poolOnly = s.poolOnly && myPool.Count > 0;
+            if (!string.IsNullOrEmpty(s.updatedAt)) settingsUpdatedAt = s.updatedAt;
             SaveState(false);
 
             lastCloudSettingsSig = ComputeCloudSettingsSig();
@@ -1988,8 +2084,19 @@ namespace KiruyhaDraft
                         }
                         if (s != null)
                         {
-                            ApplyCloudSettings(s);
-                            ShowToast("Настройки загружены из облака");
+                            DateTime cloudDt = DateTime.MinValue, localDt = DateTime.MinValue;
+                            bool hasCloudDt = !string.IsNullOrEmpty(s.updatedAt) && DateTime.TryParse(s.updatedAt, out cloudDt);
+                            bool hasLocalDt = !string.IsNullOrEmpty(settingsUpdatedAt) && DateTime.TryParse(settingsUpdatedAt, out localDt);
+                            if (hasCloudDt && hasLocalDt && localDt.ToUniversalTime() > cloudDt.ToUniversalTime().AddSeconds(2))
+                            {
+                                // Local settings are newer (e.g. edited offline) -> push to cloud instead of overwriting
+                                PushCloudSettings(false, null);
+                            }
+                            else
+                            {
+                                ApplyCloudSettings(s);
+                                ShowToast("Настройки загружены из облака");
+                            }
                         }
                         else if (pushIfEmpty)
                         {
@@ -2001,6 +2108,15 @@ namespace KiruyhaDraft
             });
         }
 
+        private ImageSource GetDiscordAvatar(DiscordUserInfo user)
+        {
+            if (user == null || imgCache == null) return null;
+            string url = user.GetAvatarUrl();
+            if (string.IsNullOrEmpty(url)) return null;
+            string key = "discord_av_" + user.id + "_" + user.avatar;
+            return imgCache.GetUrlImage(key, url);
+        }
+
         private void UpdateDiscordButtonUI()
         {
             if (discordText == null || discordDot == null) return;
@@ -2009,13 +2125,27 @@ namespace KiruyhaDraft
                 string name = discordSession.User.DisplayName;
                 if (name.Length > 12) name = name.Substring(0, 11) + "…";
                 discordText.Text = name;
-                discordDot.Fill = CloudSyncService.IsCloudApiConfigured() ? Theme.Radiant : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x58, 0x65, 0xF2));
+                ImageSource av = GetDiscordAvatar(discordSession.User);
+                if (av != null)
+                {
+                    discordDot.Width = 18;
+                    discordDot.Height = 18;
+                    discordDot.Fill = new ImageBrush(av) { Stretch = Stretch.UniformToFill };
+                }
+                else
+                {
+                    discordDot.Width = 6;
+                    discordDot.Height = 6;
+                    discordDot.Fill = CloudSyncService.IsCloudApiConfigured() ? Theme.Radiant : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x58, 0x65, 0xF2));
+                }
                 if (discordBtn != null)
-                    discordBtn.ToolTip = "Discord: @" + discordSession.User.username + (CloudSyncService.IsCloudApiConfigured() ? " • облако подключено" : " • ожидание Cloudflare Worker");
+                    discordBtn.ToolTip = "Discord: @" + discordSession.User.username + (CloudSyncService.IsCloudApiConfigured() ? " • автосинхронизация включена" : " • ожидание Cloudflare Worker");
             }
             else
             {
                 discordText.Text = "Discord";
+                discordDot.Width = 6;
+                discordDot.Height = 6;
                 discordDot.Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x58, 0x65, 0xF2));
                 if (discordBtn != null)
                     discordBtn.ToolTip = "Войти через Discord для сохранения настроек в облаке";
@@ -2027,6 +2157,7 @@ namespace KiruyhaDraft
             DiscordAccountDialog dlg = new DiscordAccountDialog(
                 this,
                 delegate { return discordSession; },
+                delegate(DiscordUserInfo u) { return GetDiscordAvatar(u); },
                 delegate(DiscordSession s)
                 {
                     discordSession = s;
@@ -2042,13 +2173,6 @@ namespace KiruyhaDraft
                     discordSession = null;
                     UpdateDiscordButtonUI();
                     ShowToast("Вы вышли из аккаунта Discord");
-                },
-                delegate(Action<string> cb) { PushCloudSettings(false, cb); },
-                delegate(Action<string> cb) { PullCloudSettings(false, cb); },
-                delegate(Action<string> cb)
-                {
-                    if (discordSession == null) { cb("Не выполнен вход."); return; }
-                    CloudSyncService.DeleteCloudSettingsAsync(discordSession, cb);
                 });
             dlg.ShowDialog();
         }
@@ -2056,7 +2180,12 @@ namespace KiruyhaDraft
         private void OpenFeedbackDialog()
         {
             string mode = cmDemoActive ? "Captains Mode" : "All Pick";
-            FeedbackDialog dlg = new FeedbackDialog(this, delegate { return discordSession; }, AppVersion, mode);
+            FeedbackDialog dlg = new FeedbackDialog(
+                this,
+                delegate { return discordSession; },
+                AppVersion,
+                mode,
+                delegate { return ScreenCapture.CaptureDraftHeaderJpegBase64(cal); });
             dlg.ShowDialog();
         }
 

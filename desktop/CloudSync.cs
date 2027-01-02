@@ -32,6 +32,12 @@ namespace KiruyhaDraft
                 return "Discord User";
             }
         }
+
+        public string GetAvatarUrl()
+        {
+            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(avatar)) return "";
+            return "https://cdn.discordapp.com/avatars/" + id + "/" + avatar + ".png?size=64";
+        }
     }
 
     public class DiscordSession
@@ -58,6 +64,13 @@ namespace KiruyhaDraft
         public double MinConf = 0.58;
     }
 
+    public class CloudOverlayData
+    {
+        public double left = -1;
+        public double top = -1;
+        public double width = 680;
+    }
+
     public class SyncedSettings
     {
         public int hotkeyMods = 0x0002;
@@ -67,6 +80,7 @@ namespace KiruyhaDraft
         public string mySide = "radiant";
         public bool poolOnly = false;
         public CloudCalibrationData calibration = new CloudCalibrationData();
+        public CloudOverlayData overlay = new CloudOverlayData();
         public string appVersion = "";
         public string updatedAt = "";
     }
@@ -618,43 +632,7 @@ namespace KiruyhaDraft
             });
         }
 
-        public static void DeleteCloudSettingsAsync(DiscordSession session, Action<string> callback)
-        {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                string api = GetApiBaseUrl();
-                if (string.IsNullOrEmpty(api))
-                {
-                    if (callback != null) callback("Облачный сервер Cloudflare ещё не подключён.");
-                    return;
-                }
-                string err;
-                if (!EnsureValidAccessToken(session, out err))
-                {
-                    if (callback != null) callback(err);
-                    return;
-                }
-                try
-                {
-                    int code;
-                    HttpRequest(api + "/v1/settings", "DELETE", null, null, session.AccessToken, 10000, out code);
-                    if (code >= 200 && code < 300)
-                    {
-                        if (callback != null) callback("");
-                    }
-                    else
-                    {
-                        if (callback != null) callback("Ошибка удаления (HTTP " + code + ").");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (callback != null) callback(ex.Message);
-                }
-            });
-        }
-
-        public static void SendFeedbackAsync(DiscordSession session, string category, string message, string contact, string appVersion, string mode, Action<bool, string> callback)
+        public static void SendFeedbackAsync(DiscordSession session, string category, string message, string contact, string appVersion, string mode, string screenshotBase64, Action<bool, string> callback)
         {
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -672,6 +650,7 @@ namespace KiruyhaDraft
                     payload["contact"] = contact ?? "";
                     payload["appVersion"] = appVersion ?? "";
                     payload["mode"] = mode ?? "";
+                    if (!string.IsNullOrEmpty(screenshotBase64)) payload["screenshotBase64"] = screenshotBase64;
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     string json = js.Serialize(payload);
                     string token = null;
@@ -708,11 +687,9 @@ namespace KiruyhaDraft
     {
         private readonly SolidColorBrush discordBrush = new SolidColorBrush(Color.FromRgb(0x58, 0x65, 0xF2));
         private readonly Func<DiscordSession> getSession;
+        private readonly Func<DiscordUserInfo, ImageSource> getAvatar;
         private readonly Action<DiscordSession> onSignedIn;
         private readonly Action onSignedOut;
-        private readonly Action<Action<string>> onPushNow;
-        private readonly Action<Action<string>> onPullNow;
-        private readonly Action<Action<string>> onDeleteCloud;
 
         private StackPanel body;
         private TextBlock statusTb;
@@ -721,19 +698,15 @@ namespace KiruyhaDraft
         public DiscordAccountDialog(
             Window owner,
             Func<DiscordSession> getSessionFn,
+            Func<DiscordUserInfo, ImageSource> getAvatarFn,
             Action<DiscordSession> onSignedInFn,
-            Action onSignedOutFn,
-            Action<Action<string>> onPushNowFn,
-            Action<Action<string>> onPullNowFn,
-            Action<Action<string>> onDeleteCloudFn)
+            Action onSignedOutFn)
         {
             Owner = owner;
             getSession = getSessionFn;
+            getAvatar = getAvatarFn;
             onSignedIn = onSignedInFn;
             onSignedOut = onSignedOutFn;
-            onPushNow = onPushNowFn;
-            onPullNow = onPullNowFn;
-            onDeleteCloud = onDeleteCloudFn;
 
             Title = "Аккаунт Discord — DotaDrafter";
             Width = 456;
@@ -913,14 +886,27 @@ namespace KiruyhaDraft
                     Padding = new Thickness(12),
                     Margin = new Thickness(0, 0, 0, 12)
                 };
-                StackPanel cSp = new StackPanel();
+                StackPanel row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                ImageSource avSrc = getAvatar != null ? getAvatar(sess.User) : null;
+                Ellipse av = new Ellipse
+                {
+                    Width = 40,
+                    Height = 40,
+                    Margin = new Thickness(0, 0, 12, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Fill = avSrc != null ? (Brush)new ImageBrush(avSrc) { Stretch = Stretch.UniformToFill } : (Brush)discordBrush
+                };
+                row.Children.Add(av);
+
+                StackPanel cSp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
                 cSp.Children.Add(new TextBlock { Text = sess.User.DisplayName, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1 });
-                cSp.Children.Add(new TextBlock { Text = "@" + sess.User.username, FontSize = 11.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, Margin = new Thickness(0, 2, 0, 6) });
+                cSp.Children.Add(new TextBlock { Text = "@" + sess.User.username, FontSize = 11.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, Margin = new Thickness(0, 1, 0, 4) });
                 string syncLine = cloudReady
-                    ? (!string.IsNullOrEmpty(sess.LastSyncUtc) ? ("Последняя синхронизация: " + FormatLocalTime(sess.LastSyncUtc)) : "Облако подключено")
-                    : "Ожидание деплоя Cloudflare Worker для облачной синхронизации";
+                    ? (!string.IsNullOrEmpty(sess.LastSyncUtc) ? ("Последняя синхронизация: " + FormatLocalTime(sess.LastSyncUtc)) : "Автосинхронизация включена")
+                    : "Ожидание деплоя Cloudflare Worker";
                 cSp.Children.Add(new TextBlock { Text = syncLine, FontSize = 11.5, Foreground = cloudReady ? Theme.Radiant : Theme.Text3, TextWrapping = TextWrapping.Wrap });
-                card.Child = cSp;
+                row.Children.Add(cSp);
+                card.Child = row;
                 body.Children.Add(card);
 
                 statusTb = new TextBlock
@@ -958,17 +944,21 @@ namespace KiruyhaDraft
         private System.Windows.Controls.TextBox messageBox;
         private System.Windows.Controls.TextBox contactBox;
         private System.Windows.Controls.CheckBox attachMeta;
+        private System.Windows.Controls.CheckBox attachScreenshot;
         private TextBlock countTb;
         private TextBlock statusTb;
         private System.Windows.Controls.Button sendBtn;
+        private readonly Func<string> capturePanelFn;
 
         public FeedbackDialog(
             Window owner,
             Func<DiscordSession> getSessionFn,
             string appVersion,
-            string currentMode)
+            string currentMode,
+            Func<string> capturePanel)
         {
             Owner = owner;
+            capturePanelFn = capturePanel;
             Title = "Обратная связь — DotaDrafter";
             Width = 480;
             SizeToContent = SizeToContent.Height;
@@ -1071,9 +1061,19 @@ namespace KiruyhaDraft
                 IsChecked = true,
                 Foreground = Theme.Text2,
                 FontSize = 11.5,
-                Margin = new Thickness(0, 0, 0, 12)
+                Margin = new Thickness(0, 0, 0, 6)
             };
             sp.Children.Add(attachMeta);
+
+            attachScreenshot = new System.Windows.Controls.CheckBox
+            {
+                Content = "Прикрепить скриншот верхней панели драфта",
+                IsChecked = false,
+                Foreground = Theme.Text2,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            sp.Children.Add(attachScreenshot);
 
             statusTb = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 10), Visibility = Visibility.Collapsed };
             sp.Children.Add(statusTb);
@@ -1140,6 +1140,11 @@ namespace KiruyhaDraft
                 statusTb.Visibility = Visibility.Visible;
 
                 DiscordSession curSess = getSessionFn != null ? getSessionFn() : null;
+                string shotB64 = "";
+                if (attachScreenshot != null && attachScreenshot.IsChecked == true && capturePanelFn != null)
+                {
+                    try { shotB64 = capturePanelFn() ?? ""; } catch { shotB64 = ""; }
+                }
                 CloudSyncService.SendFeedbackAsync(
                     curSess,
                     selectedCategory,
@@ -1147,6 +1152,7 @@ namespace KiruyhaDraft
                     (contactBox.Text ?? "").Trim(),
                     attachMeta.IsChecked == true ? appVersion : "",
                     attachMeta.IsChecked == true ? currentMode : "",
+                    shotB64,
                     delegate(bool ok, string err)
                     {
                         Dispatcher.BeginInvoke((Action)delegate
@@ -1182,6 +1188,10 @@ namespace KiruyhaDraft
                 kv.Value.BorderBrush = active ? Theme.AccentBorder : Theme.Border;
                 TextBlock tb = kv.Value.Child as TextBlock;
                 if (tb != null) tb.Foreground = active ? Theme.Accent : Theme.Text2;
+            }
+            if (attachScreenshot != null && selectedCategory == "recognition")
+            {
+                attachScreenshot.IsChecked = true;
             }
         }
     }

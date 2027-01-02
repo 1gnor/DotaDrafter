@@ -187,6 +187,12 @@ namespace KiruyhaDraft
             this.onScanClick = onScanClick;
             this.onResetScan = onResetScan;
 
+            try
+            {
+                Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), Theme.CreateDarkScrollBarStyle());
+            }
+            catch { }
+
             this.imgCache.ImageLoaded += ApplyLoadedImage;
 
             draftTimer = new DispatcherTimer();

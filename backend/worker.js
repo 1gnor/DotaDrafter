@@ -6,7 +6,8 @@
 
 const DISCORD_API_ME = "https://discord.com/api/v10/users/@me";
 const MAX_SETTINGS_BYTES = 16384;
-const MAX_FEEDBACK_BYTES = 8192;
+const MAX_FEEDBACK_BYTES = 380000;
+const MAX_SCREENSHOT_B64_LEN = 340000; // ~250 KB raw JPEG
 const FEEDBACK_RATE_LIMIT = 5; // per hour per hashed IP
 const FEEDBACK_CATEGORIES = new Set(["bug", "idea", "recognition", "other"]);
 
@@ -130,6 +131,13 @@ function sanitizeSettings(raw) {
     ? raw.hotkeyLabel.trim().slice(0, 32)
     : "Ctrl+L";
 
+  const overlayRaw = raw.overlay && typeof raw.overlay === "object" ? raw.overlay : null;
+  const overlay = overlayRaw ? {
+    left: clampNum(overlayRaw.left, -4000, 8000, -1),
+    top: clampNum(overlayRaw.top, -4000, 8000, -1),
+    width: clampNum(overlayRaw.width, 420, 1400, 680)
+  } : null;
+
   return {
     hotkeyMods: Math.floor(clampNum(raw.hotkeyMods, 0, 15, 2)),
     hotkeyVk: Math.floor(clampNum(raw.hotkeyVk, 1, 255, 0x4C)),
@@ -138,6 +146,7 @@ function sanitizeSettings(raw) {
     mySide: raw.mySide === "dire" ? "dire" : "radiant",
     poolOnly: Boolean(raw.poolOnly),
     calibration,
+    overlay,
     appVersion: typeof raw.appVersion === "string" ? raw.appVersion.slice(0, 24) : "",
     updatedAt: new Date().toISOString()
   };
@@ -157,7 +166,7 @@ function isAllowedWebhook(url) {
          url.startsWith("https://discordapp.com/api/webhooks/");
 }
 
-async function forwardFeedbackEmail(apiKey, toEmail, entry) {
+async function forwardFeedbackEmail(apiKey, toEmail, entry, screenshotBase64) {
   try {
     const labels = {
       bug: "Ошибка",
@@ -173,10 +182,24 @@ async function forwardFeedbackEmail(apiKey, toEmail, entry) {
       entry.discordTag ? ("Discord: " + entry.discordTag + (entry.discordId ? " (" + entry.discordId + ")" : "")) : "",
       entry.contact ? ("Контакт: " + entry.contact) : "",
       "Дата: " + entry.createdAt,
+      screenshotBase64 ? "Вложение: draft_panel.jpg" : "",
       "",
       "Сообщение:",
       entry.message
     ].filter(Boolean);
+
+    const payload = {
+      from: "DotaDrafter <onboarding@resend.dev>",
+      to: [toEmail],
+      subject: "[DotaDrafter] " + catLabel + (entry.appVersion ? " (v" + entry.appVersion + ")" : ""),
+      text: lines.join("\n")
+    };
+    if (screenshotBase64) {
+      payload.attachments = [{
+        filename: "draft_panel.jpg",
+        content: screenshotBase64
+      }];
+    }
 
     const resp = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -184,12 +207,7 @@ async function forwardFeedbackEmail(apiKey, toEmail, entry) {
         "Authorization": "Bearer " + apiKey,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        from: "DotaDrafter <onboarding@resend.dev>",
-        to: [toEmail],
-        subject: "[DotaDrafter] " + catLabel + (entry.appVersion ? " (v" + entry.appVersion + ")" : ""),
-        text: lines.join("\n")
-      })
+      body: JSON.stringify(payload)
     });
     if (!resp.ok) {
       logJson("error", { event: "resend_failed", status: resp.status });
@@ -311,6 +329,14 @@ export default {
       const token = extractBearer(request);
       const user = token ? await verifyDiscordUser(token) : null;
 
+      let screenshotBase64 = "";
+      if (typeof d.screenshotBase64 === "string" && d.screenshotBase64.length > 100 && d.screenshotBase64.length <= MAX_SCREENSHOT_B64_LEN) {
+        const cleaned = d.screenshotBase64.trim();
+        if (/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+          screenshotBase64 = cleaned;
+        }
+      }
+
       const id = crypto.randomUUID();
       const entry = {
         id: id,
@@ -319,6 +345,7 @@ export default {
         contact: contact,
         appVersion: appVersion,
         mode: mode,
+        hasScreenshot: Boolean(screenshotBase64),
         discordId: user ? user.id : "",
         discordTag: user ? (user.global_name || user.username) : "",
         createdAt: new Date().toISOString()
@@ -326,14 +353,14 @@ export default {
 
       const fbKey = "fb:" + entry.createdAt + "_" + id;
       await env.SETTINGS_KV.put(fbKey, JSON.stringify(entry));
-      logJson("info", { event: "feedback_saved", id: id, category: category, hasUser: Boolean(user) });
+      logJson("info", { event: "feedback_saved", id: id, category: category, hasUser: Boolean(user), hasScreenshot: Boolean(screenshotBase64) });
 
       if (isAllowedWebhook(env.DISCORD_WEBHOOK_URL)) {
         ctx.waitUntil(forwardFeedbackWebhook(env.DISCORD_WEBHOOK_URL, entry));
       }
       if (typeof env.RESEND_API_KEY === "string" && env.RESEND_API_KEY.trim().length > 8 &&
           typeof env.FEEDBACK_TO_EMAIL === "string" && env.FEEDBACK_TO_EMAIL.includes("@")) {
-        ctx.waitUntil(forwardFeedbackEmail(env.RESEND_API_KEY.trim(), env.FEEDBACK_TO_EMAIL.trim(), entry));
+        ctx.waitUntil(forwardFeedbackEmail(env.RESEND_API_KEY.trim(), env.FEEDBACK_TO_EMAIL.trim(), entry, screenshotBase64));
       }
 
       return jsonResp({ ok: true, id: id });

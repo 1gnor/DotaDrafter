@@ -1018,40 +1018,55 @@ namespace KiruyhaDraft
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT { public int Left, Top, Right, Bottom; }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT { public int X, Y; }
 
+        private static bool TryGetWindowBounds(IntPtr h, out CaptureBoundsInfo info)
+        {
+            info = null;
+            if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) return false;
+            RECT cr;
+            if (!GetClientRect(h, out cr)) return false;
+            int cw = cr.Right - cr.Left;
+            int ch = cr.Bottom - cr.Top;
+            if (cw < 640 || ch < 360) return false;
+            POINT origin = new POINT { X = 0, Y = 0 };
+            ClientToScreen(h, ref origin);
+            info = new CaptureBoundsInfo();
+            info.Rect = new Rectangle(origin.X, origin.Y, cw, ch);
+            info.Source = "dota2";
+            double aspect = cw / (double)ch;
+            info.IsCenteredScale = Math.Abs(aspect - (16.0 / 9.0)) > 0.04;
+            return true;
+        }
+
         public static CaptureBoundsInfo GetCaptureBounds(CalibrationConfig cfg)
         {
-            CaptureBoundsInfo info = new CaptureBoundsInfo();
+            CaptureBoundsInfo info;
             try
             {
                 System.Diagnostics.Process[] procs = System.Diagnostics.Process.GetProcessesByName("dota2");
                 foreach (System.Diagnostics.Process p in procs)
                 {
-                    IntPtr h = p.MainWindowHandle;
-                    if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) continue;
-                    RECT cr;
-                    if (!GetClientRect(h, out cr)) continue;
-                    int cw = cr.Right - cr.Left;
-                    int ch = cr.Bottom - cr.Top;
-                    if (cw < 640 || ch < 360) continue;
-                    POINT origin = new POINT { X = 0, Y = 0 };
-                    ClientToScreen(h, ref origin);
-                    info.Rect = new Rectangle(origin.X, origin.Y, cw, ch);
-                    info.Source = "dota2";
-                    double aspect = cw / (double)ch;
-                    info.IsCenteredScale = Math.Abs(aspect - (16.0 / 9.0)) > 0.04;
-                    return info;
+                    if (TryGetWindowBounds(p.MainWindowHandle, out info)) return info;
                 }
+                // Fallback: SDL window handle (works even when MainWindowHandle is empty or on secondary monitor)
+                IntPtr sdl = FindWindow("SDL_app", "Dota 2");
+                if (TryGetWindowBounds(sdl, out info)) return info;
+                IntPtr byTitle = FindWindow(null, "Dota 2");
+                if (TryGetWindowBounds(byTitle, out info)) return info;
             }
             catch { }
 
+            info = new CaptureBoundsInfo();
             Screen[] screens = Screen.AllScreens;
-            int idx = Math.Max(0, Math.Min(screens.Length - 1, cfg.ScreenIndex));
+            int idx = Math.Max(0, Math.Min(screens.Length - 1, cfg != null ? cfg.ScreenIndex : 0));
             info.Rect = screens[idx].Bounds;
             info.Source = "screen";
             double sAspect = info.Rect.Width / (double)Math.Max(1, info.Rect.Height);
@@ -1062,6 +1077,56 @@ namespace KiruyhaDraft
 
     public static class ScreenCapture
     {
+        public static string CaptureDraftHeaderJpegBase64(CalibrationConfig cfg)
+        {
+            try
+            {
+                CaptureBoundsInfo bi = DotaWindowHelper.GetCaptureBounds(cfg);
+                Rectangle bounds = bi.Rect;
+                int capW = Math.Max(100, bounds.Width);
+                int capH = Math.Max(80, (int)Math.Round(bounds.Height * 0.14));
+                using (Bitmap raw = new Bitmap(capW, capH, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(raw))
+                    {
+                        g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new System.Drawing.Size(capW, capH));
+                    }
+                    int outW = Math.Min(1280, capW);
+                    int outH = Math.Max(60, (int)Math.Round(capH * (outW / (double)capW)));
+                    using (Bitmap scaled = new Bitmap(outW, outH, PixelFormat.Format24bppRgb))
+                    {
+                        using (Graphics gs = Graphics.FromImage(scaled))
+                        {
+                            gs.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                            gs.DrawImage(raw, 0, 0, outW, outH);
+                        }
+                        ImageCodecInfo jpgCodec = null;
+                        foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
+                        {
+                            if (c.MimeType == "image/jpeg") { jpgCodec = c; break; }
+                        }
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            if (jpgCodec != null)
+                            {
+                                EncoderParameters ep = new EncoderParameters(1);
+                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 70L);
+                                scaled.Save(ms, jpgCodec, ep);
+                            }
+                            else
+                            {
+                                scaled.Save(ms, ImageFormat.Jpeg);
+                            }
+                            byte[] bytes = ms.ToArray();
+                            if (bytes.Length == 0 || bytes.Length > 240000) return "";
+                            return Convert.ToBase64String(bytes);
+                        }
+                    }
+                }
+            }
+            catch { return ""; }
+        }
+
         public static Bitmap CaptureTeamRegion(CalibrationConfig cfg, CaptureBoundsInfo boundsInfo, bool isRadiant, double yOffsetFrac, double hScale)
         {
             Rectangle bounds = boundsInfo != null ? boundsInfo.Rect : DotaWindowHelper.GetCaptureBounds(cfg).Rect;
