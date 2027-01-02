@@ -1612,9 +1612,9 @@ namespace KiruyhaDraft
                 if (roleFilter >= 1 && roleFilter <= 5)
                 {
                     int posIdx = prof.pos.IndexOf(roleFilter);
-                    if (posIdx == 0) score += isLastPick ? 2.0 : 0.8;
-                    else if (posIdx == 1) score += isLastPick ? 0.6 : 0.2;
-                    else if (posIdx >= 2) score -= isLastPick ? 1.4 : 0.4;
+                    if (posIdx == 0) score += isLastPick ? 2.5 : 1.0;
+                    else if (posIdx == 1) score -= isLastPick ? 3.5 : 1.5;
+                    else if (posIdx >= 2) score -= isLastPick ? 7.5 : 3.5;
                 }
 
                 if (needsCtrl && GetAxisScore(prof, 0) >= 7) { score += 2.6; good.Add(new ReasonEntry { Type = "gap", Text = "Закрывает нехватку контроля в драфте" }); }
@@ -1661,11 +1661,24 @@ namespace KiruyhaDraft
             }
 
             List<HeroRecommendation> goodPool = list;
-            if (roleFilter == 0 && allies.Count > 0 && allies.Count < 5 && missingPos.Count > 0)
+            int minPool = Math.Min(limit, 3);
+            if (roleFilter >= 1 && roleFilter <= 5)
             {
-                List<HeroRecommendation> filling = list.Where(r => r.Profile.pos.Any(p => missingPos.Contains(p))).ToList();
-                if (filling.Count >= Math.Min(limit, 3))
-                    goodPool = filling;
+                List<HeroRecommendation> primary = list.Where(r => r.Profile.pos.Count > 0 && r.Profile.pos[0] == roleFilter).ToList();
+                if (primary.Count >= minPool)
+                    goodPool = primary;
+            }
+            else if (roleFilter == 0 && allies.Count > 0 && allies.Count < 5 && missingPos.Count > 0)
+            {
+                List<HeroRecommendation> primaryMissing = list.Where(r => r.Profile.pos.Count > 0 && missingPos.Contains(r.Profile.pos[0])).ToList();
+                if (primaryMissing.Count >= minPool)
+                    goodPool = primaryMissing;
+                else
+                {
+                    List<HeroRecommendation> filling = list.Where(r => r.Profile.pos.Any(p => missingPos.Contains(p))).ToList();
+                    if (filling.Count >= minPool)
+                        goodPool = filling;
+                }
             }
             set.Good = goodPool.OrderByDescending(x => x.Score).Take(limit).ToList();
             set.Bad = list.OrderBy(x => x.Score).Take(limit).ToList();
