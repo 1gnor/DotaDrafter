@@ -1210,7 +1210,9 @@ namespace KiruyhaDraft
         private ImageCache imgCache;
         private Grid rootGrid;
         private CaptainsModeView cmView;
+        private MatchAnalyzerView ruinerView;
         private bool cmDemoActive = false;
+        private bool ruinerActive = false;
         private GlobalHotkeyPoller hotkeyPoller;
         private DispatcherTimer scanTimer;
         private DispatcherTimer uiTick;
@@ -2765,7 +2767,7 @@ namespace KiruyhaDraft
         private void OpenFeedbackDialog()
         {
             CancelHotkeyListening();
-            string mode = cmDemoActive ? "Captains Mode" : "All Pick";
+            string mode = ruinerActive ? "Разбор матча" : (cmDemoActive ? "Captains Mode" : "All Pick");
             FeedbackDialog dlg = new FeedbackDialog(this, delegate { return discordSession; }, AppVersion, mode);
             dlg.ShowDialog();
         }
@@ -2931,15 +2933,26 @@ namespace KiruyhaDraft
 
         private void ToggleCaptainsModeDemo(bool show)
         {
+            SwitchAppMode(show ? "cm" : "allpick");
+        }
+
+        private void SwitchAppMode(string mode)
+        {
             CancelHotkeyListening();
-            if (show == cmDemoActive) return;
+            bool wantCm = mode == "cm";
+            bool wantRuiner = mode == "ruiner";
+            if (wantCm == cmDemoActive && wantRuiner == ruinerActive) return;
+
             Interlocked.Increment(ref scanGen);
             if (scanTimer != null) scanTimer.Stop();
             scanUntilUtc = DateTime.MinValue;
             if (tray != null) tray.Text = "DotaDrafter";
-            cmDemoActive = show;
+
+            cmDemoActive = wantCm;
+            ruinerActive = wantRuiner;
             UpdateHotkeyButtonUI();
-            if (show)
+
+            if (wantCm)
             {
                 if (cmView == null)
                 {
@@ -2948,7 +2961,8 @@ namespace KiruyhaDraft
                         imgCache,
                         myPool,
                         mySide,
-                        delegate { ToggleCaptainsModeDemo(false); },
+                        delegate { SwitchAppMode("allpick"); },
+                        delegate { SwitchAppMode("ruiner"); },
                         delegate { SaveState(); RenderHeroGrid(); RefreshAnalysisAndArena(); },
                         delegate(string msg) { ShowToast(msg); },
                         delegate { StartTimedScan(); },
@@ -2962,13 +2976,27 @@ namespace KiruyhaDraft
                 {
                     cmView.SyncMySide(mySide);
                 }
-                pageScroll.Visibility = Visibility.Collapsed;
-                cmView.SetVisible(true);
             }
-            else
+
+            if (wantRuiner && ruinerView == null)
             {
-                if (cmView != null) cmView.SetVisible(false);
-                pageScroll.Visibility = Visibility.Visible;
+                ruinerView = new MatchAnalyzerView(
+                    engine,
+                    imgCache,
+                    delegate { SwitchAppMode("allpick"); },
+                    delegate { SwitchAppMode("cm"); },
+                    delegate(string msg) { ShowToast(msg); });
+                int toastIdx = rootGrid.Children.IndexOf(toastBorder);
+                if (toastIdx >= 0) rootGrid.Children.Insert(toastIdx, ruinerView);
+                else rootGrid.Children.Add(ruinerView);
+            }
+
+            pageScroll.Visibility = (!wantCm && !wantRuiner) ? Visibility.Visible : Visibility.Collapsed;
+            if (cmView != null) cmView.SetVisible(wantCm);
+            if (ruinerView != null) ruinerView.SetVisible(wantRuiner);
+
+            if (!wantCm && !wantRuiner)
+            {
                 RenderHeroGrid();
                 RefreshAnalysisAndArena();
             }
@@ -3062,20 +3090,12 @@ namespace KiruyhaDraft
             brandText.Children.Add(verTb);
             brand.Children.Add(brandText);
 
-            Border modeSeg = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(2), Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-            StackPanel modeSegSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
-            Border apActive = new Border { Background = Theme.Surface3, CornerRadius = new CornerRadius(6), Padding = new Thickness(11, 5, 11, 5) };
-            apActive.Child = new TextBlock { Text = "All Pick", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Accent };
-            modeSegSp.Children.Add(apActive);
-
-            System.Windows.Controls.Button cmDemoBtn = MakeFlatButton("CaptainsMode(Demo)", Theme.Transparent, Theme.Text2, Theme.Transparent, new Thickness(11, 5, 11, 5), new CornerRadius(6), delegate { ToggleCaptainsModeDemo(true); });
-            cmDemoBtn.FontSize = 12;
-            cmDemoBtn.FontWeight = FontWeights.Medium;
-            cmDemoBtn.ToolTip = "Открыть демо-режим Captains Mode (порядок 7.34+, 14 банов, 10 пиков, таймеры и советы)";
-            cmDemoBtn.MouseEnter += delegate { cmDemoBtn.Background = Theme.Surface2; cmDemoBtn.Foreground = Theme.Text1; };
-            cmDemoBtn.MouseLeave += delegate { cmDemoBtn.Background = Theme.Transparent; cmDemoBtn.Foreground = Theme.Text2; };
-            modeSegSp.Children.Add(cmDemoBtn);
-            modeSeg.Child = modeSegSp;
+            Border modeSeg = MatchAnalyzerView.BuildModeSwitcher(
+                "allpick",
+                null,
+                delegate { SwitchAppMode("cm"); },
+                delegate { SwitchAppMode("ruiner"); });
+            modeSeg.Margin = new Thickness(14, 0, 0, 0);
             brand.Children.Add(modeSeg);
 
             DockPanel.SetDock(brand, Dock.Left);
@@ -4041,6 +4061,7 @@ namespace KiruyhaDraft
             axSp.Children.Add(new TextBlock { Text = "Сравнение сторон драфта", FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 12) });
             foreach (AxisDef ax in engine.Axes)
             {
+                if (ax.key == "surv") continue;
                 double rv = mu.Radiant.Axes[ax.key];
                 double dv = mu.Dire.Axes[ax.key];
                 double rRaw = mu.Radiant.AxesRaw[ax.key];

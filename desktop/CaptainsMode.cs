@@ -81,6 +81,7 @@ namespace KiruyhaDraft
         private readonly ImageCache imgCache;
         private readonly HashSet<int> myPool;
         private readonly Action onExit;
+        private readonly Action onGoRuiner;
         private readonly Action onPoolChanged;
         private readonly Action<string> onToast;
         private readonly Action onScanClick;
@@ -176,6 +177,7 @@ namespace KiruyhaDraft
             HashSet<int> myPool,
             string initialMySide,
             Action onExit,
+            Action onGoRuiner,
             Action onPoolChanged,
             Action<string> onToast,
             Action onScanClick,
@@ -187,6 +189,7 @@ namespace KiruyhaDraft
             this.mySide = (initialMySide == "dire") ? "dire" : "radiant";
             this.viewSide = this.mySide;
             this.onExit = onExit;
+            this.onGoRuiner = onGoRuiner;
             this.onPoolChanged = onPoolChanged;
             this.onToast = onToast;
             this.onScanClick = onScanClick;
@@ -875,20 +878,7 @@ namespace KiruyhaDraft
             brandText.Children.Add(new TextBlock { Text = "version " + MainWindow.AppVersion, FontSize = 9.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, Margin = new Thickness(0, 1, 0, 0) });
             left.Children.Add(brandText);
 
-            Border seg = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(2), VerticalAlignment = VerticalAlignment.Center };
-            StackPanel segSp = new StackPanel { Orientation = Orientation.Horizontal };
-            System.Windows.Controls.Button backBtn = MakeFlatButton("All Pick", Theme.Transparent, Theme.Text2, Theme.Transparent, new Thickness(11, 5, 11, 5), new CornerRadius(6), delegate { if (onExit != null) onExit(); });
-            backBtn.FontSize = 12;
-            backBtn.FontWeight = FontWeights.Medium;
-            backBtn.MouseEnter += delegate { backBtn.Background = Theme.Surface2; backBtn.Foreground = Theme.Text1; };
-            backBtn.MouseLeave += delegate { backBtn.Background = Theme.Transparent; backBtn.Foreground = Theme.Text2; };
-            segSp.Children.Add(backBtn);
-
-            Border cmActive = new Border { Background = Theme.Surface3, CornerRadius = new CornerRadius(6), Padding = new Thickness(11, 5, 11, 5) };
-            cmActive.Child = new TextBlock { Text = "CaptainsMode(Demo)", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Accent };
-            segSp.Children.Add(cmActive);
-            seg.Child = segSp;
-            left.Children.Add(seg);
+            left.Children.Add(MatchAnalyzerView.BuildModeSwitcher("cm", onExit, null, onGoRuiner));
 
             DockPanel.SetDock(left, Dock.Left);
             dp.Children.Add(left);
@@ -2247,6 +2237,7 @@ namespace KiruyhaDraft
             axSp.Children.Add(new TextBlock { Text = "Сравнение сторон драфта", FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 12) });
             foreach (AxisDef ax in engine.Axes)
             {
+                if (ax.key == "surv") continue;
                 double rv = mu.Radiant.Axes[ax.key];
                 double dv = mu.Dire.Axes[ax.key];
                 double rRaw = mu.Radiant.AxesRaw[ax.key];
