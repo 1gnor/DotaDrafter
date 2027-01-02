@@ -102,6 +102,7 @@ namespace KiruyhaDraft
         private List<int> liveDirePicks = new List<int>();
         private List<int> liveRadBans = new List<int>();
         private List<int> liveDireBans = new List<int>();
+        private List<Tuple<string, int>> manualLiveHistory = new List<Tuple<string, int>>();
         private Dictionary<int, int> radRoles = new Dictionary<int, int>();
         private Dictionary<int, int> direRoles = new Dictionary<int, int>();
 
@@ -114,6 +115,8 @@ namespace KiruyhaDraft
         private int direReserveSecs = 114;
         private bool timerRunning = false;
         private DispatcherTimer draftTimer;
+        private long lastActionClickTicks = 0;
+        private const long ActionCooldownTicks = 250L * TimeSpan.TicksPerMillisecond;
 
         private Dictionary<string, List<System.Windows.Controls.Image>> activeImgBindings = new Dictionary<string, List<System.Windows.Controls.Image>>();
         private Dictionary<string, List<System.Windows.Controls.Image>> heroGridImgBindings = new Dictionary<string, List<System.Windows.Controls.Image>>();
@@ -121,7 +124,9 @@ namespace KiruyhaDraft
         private ScrollViewer pageScroll;
         private ScrollViewer gridScroll;
         private UniformGrid heroGrid;
+        private TextBlock heroGridEmptyText;
         private string lastGridSig = "";
+        private bool gridRenderedOnce = false;
         private string lastRenderedTab = "";
 
         private System.Windows.Controls.Button fpRadBtn;
@@ -201,7 +206,7 @@ namespace KiruyhaDraft
 
             Background = Theme.Bg;
             BuildLayout();
-            ApplyPreset("mid");
+            ApplyPreset("mid", false);
         }
 
         public void SetVisible(bool visible)
@@ -211,10 +216,20 @@ namespace KiruyhaDraft
             else RenderAll();
         }
 
+        public void SyncMySide(string side)
+        {
+            if (side != "radiant" && side != "dire") return;
+            if (mySide == side) return;
+            mySide = side;
+            viewSide = side;
+            if (Visibility == Visibility.Visible) RenderAll();
+        }
+
         public void DisposeTimers()
         {
+            timerRunning = false;
             try { if (draftTimer != null) draftTimer.Stop(); } catch { }
-            try { imgCache.ImageLoaded -= ApplyLoadedImage; } catch { }
+            try { if (imgCache != null) imgCache.ImageLoaded -= ApplyLoadedImage; } catch { }
         }
 
         private void PauseTimer()
@@ -280,32 +295,136 @@ namespace KiruyhaDraft
             if (cmScanBtn != null && !string.IsNullOrEmpty(tooltip)) cmScanBtn.ToolTip = tooltip;
         }
 
+        private List<int> FilterScanIds(List<int> src, HashSet<int> seen, int cap)
+        {
+            List<int> res = new List<int>();
+            if (src == null) return res;
+            for (int i = 0; i < src.Count && res.Count < cap; i++)
+            {
+                int id = src[i];
+                if (id <= 0) continue;
+                if (!engine.HeroById.ContainsKey(id)) continue;
+                if (seen.Add(id)) res.Add(id);
+            }
+            return res;
+        }
+
+        private static bool ListsEqual(List<int> a, List<int> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (a[i] != b[i]) return false;
+            }
+            return true;
+        }
+
         public void ApplyScanResult(CmScanResult sr, bool manualSideLock)
         {
             if (sr == null) return;
+
+            HashSet<int> seen = new HashSet<int>();
+            List<int> newRp = FilterScanIds(sr.RadPicks, seen, 5);
+            List<int> newDp = FilterScanIds(sr.DirePicks, seen, 5);
+            List<int> newRb = FilterScanIds(sr.RadBans, seen, 7);
+            List<int> newDb = FilterScanIds(sr.DireBans, seen, 7);
+
+            bool validSide = (sr.DetectedSide == "radiant" || sr.DetectedSide == "dire");
+            int totalScanned = newRp.Count + newDp.Count + newRb.Count + newDb.Count;
+            if (totalScanned == 0)
+            {
+                if (!manualSideLock && validSide && mySide != sr.DetectedSide)
+                {
+                    mySide = sr.DetectedSide;
+                    viewSide = sr.DetectedSide;
+                    RenderAll();
+                }
+                return;
+            }
+
+            bool hadLiveScan = hasLiveScan;
+            int prevStepCount = GetAllTakenIds().Count;
+            bool scanChanged = !hadLiveScan
+                || !ListsEqual(liveRadPicks, newRp)
+                || !ListsEqual(liveDirePicks, newDp)
+                || !ListsEqual(liveRadBans, newRb)
+                || !ListsEqual(liveDireBans, newDb);
+
             hasLiveScan = true;
             activePreset = "";
             UpdatePresetButtons();
-            liveRadPicks = new List<int>(sr.RadPicks);
-            liveDirePicks = new List<int>(sr.DirePicks);
-            liveRadBans = new List<int>(sr.RadBans);
-            liveDireBans = new List<int>(sr.DireBans);
-            if (sr.RadRoles != null) foreach (var kv in sr.RadRoles) radRoles[kv.Key] = kv.Value;
-            if (sr.DireRoles != null) foreach (var kv in sr.DireRoles) direRoles[kv.Key] = kv.Value;
-            if (!manualSideLock && !string.IsNullOrEmpty(sr.DetectedSide))
+            entries.Clear();
+            liveRadPicks = newRp;
+            liveDirePicks = newDp;
+            liveRadBans = newRb;
+            liveDireBans = newDb;
+            if (scanChanged) manualLiveHistory.Clear();
+
+            Dictionary<int, int> newRadRoles = new Dictionary<int, int>();
+            HashSet<int> rpSet = new HashSet<int>(newRp);
+            foreach (var kv in radRoles)
+            {
+                if (rpSet.Contains(kv.Key) && kv.Value >= 1 && kv.Value <= 5) newRadRoles[kv.Key] = kv.Value;
+            }
+            if (sr.RadRoles != null)
+            {
+                foreach (var kv in sr.RadRoles)
+                {
+                    if (rpSet.Contains(kv.Key) && kv.Value >= 1 && kv.Value <= 5) newRadRoles[kv.Key] = kv.Value;
+                }
+            }
+            radRoles = newRadRoles;
+
+            Dictionary<int, int> newDireRoles = new Dictionary<int, int>();
+            HashSet<int> dpSet = new HashSet<int>(newDp);
+            foreach (var kv in direRoles)
+            {
+                if (dpSet.Contains(kv.Key) && kv.Value >= 1 && kv.Value <= 5) newDireRoles[kv.Key] = kv.Value;
+            }
+            if (sr.DireRoles != null)
+            {
+                foreach (var kv in sr.DireRoles)
+                {
+                    if (dpSet.Contains(kv.Key) && kv.Value >= 1 && kv.Value <= 5) newDireRoles[kv.Key] = kv.Value;
+                }
+            }
+            direRoles = newDireRoles;
+
+            if (!manualSideLock && validSide && mySide != sr.DetectedSide)
             {
                 mySide = sr.DetectedSide;
                 viewSide = sr.DetectedSide;
+            }
+
+            if (!hadLiveScan || totalScanned > prevStepCount)
+            {
+                ResetStepClock();
+            }
+            if (totalScanned >= 24 || GetCurrentStepIndex() >= 24)
+            {
+                PauseTimer();
             }
             RenderAll();
         }
 
         private void ToggleTimer()
         {
-            if (GetCurrentStepIndex() >= 24)
+            if (draftTimer == null) return;
+            int curIdx = GetCurrentStepIndex();
+            if (curIdx >= 24)
             {
                 PauseTimer();
                 return;
+            }
+            if (!timerRunning)
+            {
+                string side = GetSideForStep(curIdx);
+                int reserve = side == "radiant" ? radReserveSecs : direReserveSecs;
+                if (turnSecsLeft <= 0 && reserve <= 0)
+                {
+                    PauseTimer();
+                    return;
+                }
             }
             timerRunning = !timerRunning;
             if (timerRunning) draftTimer.Start();
@@ -385,16 +504,23 @@ namespace KiruyhaDraft
 
         private void ApplyPreset(string preset)
         {
+            ApplyPreset(preset, true);
+        }
+
+        private void ApplyPreset(string preset, bool resetScan)
+        {
             activePreset = preset;
             hasLiveScan = false;
             liveRadPicks.Clear();
             liveDirePicks.Clear();
             liveRadBans.Clear();
             liveDireBans.Clear();
+            manualLiveHistory.Clear();
             PauseTimer();
             entries.Clear();
             radRoles.Clear();
             direRoles.Clear();
+            if (resetScan && onResetScan != null) onResetScan();
 
             int count = 15;
             if (preset == "start") count = 0;
@@ -431,6 +557,15 @@ namespace KiruyhaDraft
             }
         }
 
+        private void AssignHeroWithCooldown(int heroId)
+        {
+            long now = DateTime.UtcNow.Ticks;
+            if (lastActionClickTicks != 0 && (now - lastActionClickTicks) >= 0 && (now - lastActionClickTicks) < ActionCooldownTicks)
+                return;
+            lastActionClickTicks = now;
+            AssignHeroToCurrentStep(heroId);
+        }
+
         private void AssignHeroToCurrentStep(int heroId)
         {
             int curIdx = GetCurrentStepIndex();
@@ -450,13 +585,29 @@ namespace KiruyhaDraft
                 string side = GetSideForStep(curIdx);
                 if (st.IsBan)
                 {
-                    if (side == "radiant" && liveRadBans.Count < 7) liveRadBans.Add(heroId);
-                    else if (side == "dire" && liveDireBans.Count < 7) liveDireBans.Add(heroId);
+                    if (side == "radiant" && liveRadBans.Count < 7)
+                    {
+                        liveRadBans.Add(heroId);
+                        manualLiveHistory.Add(Tuple.Create("rb", heroId));
+                    }
+                    else if (side == "dire" && liveDireBans.Count < 7)
+                    {
+                        liveDireBans.Add(heroId);
+                        manualLiveHistory.Add(Tuple.Create("db", heroId));
+                    }
                 }
                 else
                 {
-                    if (side == "radiant" && liveRadPicks.Count < 5) liveRadPicks.Add(heroId);
-                    else if (side == "dire" && liveDirePicks.Count < 5) liveDirePicks.Add(heroId);
+                    if (side == "radiant" && liveRadPicks.Count < 5)
+                    {
+                        liveRadPicks.Add(heroId);
+                        manualLiveHistory.Add(Tuple.Create("rp", heroId));
+                    }
+                    else if (side == "dire" && liveDirePicks.Count < 5)
+                    {
+                        liveDirePicks.Add(heroId);
+                        manualLiveHistory.Add(Tuple.Create("dp", heroId));
+                    }
                 }
             }
             else
@@ -475,20 +626,42 @@ namespace KiruyhaDraft
         {
             if (hasLiveScan)
             {
-                int[] map = BuildStepHeroIds();
-                int lastIdx = -1;
-                for (int i = map.Length - 1; i >= 0; i--)
+                int removedId = 0;
+                while (manualLiveHistory.Count > 0)
                 {
-                    if (map[i] > 0) { lastIdx = i; break; }
+                    int last = manualLiveHistory.Count - 1;
+                    Tuple<string, int> item = manualLiveHistory[last];
+                    manualLiveHistory.RemoveAt(last);
+                    string bucket = item.Item1;
+                    int hid = item.Item2;
+                    bool removed = false;
+                    if (bucket == "rp") removed = liveRadPicks.Remove(hid);
+                    else if (bucket == "dp") removed = liveDirePicks.Remove(hid);
+                    else if (bucket == "rb") removed = liveRadBans.Remove(hid);
+                    else if (bucket == "db") removed = liveDireBans.Remove(hid);
+                    if (removed)
+                    {
+                        removedId = hid;
+                        break;
+                    }
                 }
-                if (lastIdx < 0) return;
-                int rid = map[lastIdx];
-                liveRadPicks.Remove(rid);
-                liveDirePicks.Remove(rid);
-                liveRadBans.Remove(rid);
-                liveDireBans.Remove(rid);
-                radRoles.Remove(rid);
-                direRoles.Remove(rid);
+                if (removedId == 0)
+                {
+                    int[] map = BuildStepHeroIds();
+                    int lastIdx = -1;
+                    for (int i = map.Length - 1; i >= 0; i--)
+                    {
+                        if (map[i] > 0) { lastIdx = i; break; }
+                    }
+                    if (lastIdx < 0) return;
+                    removedId = map[lastIdx];
+                    liveRadPicks.Remove(removedId);
+                    liveDirePicks.Remove(removedId);
+                    liveRadBans.Remove(removedId);
+                    liveDireBans.Remove(removedId);
+                }
+                radRoles.Remove(removedId);
+                direRoles.Remove(removedId);
             }
             else
             {
@@ -512,6 +685,7 @@ namespace KiruyhaDraft
             liveDirePicks.Clear();
             liveRadBans.Clear();
             liveDireBans.Clear();
+            manualLiveHistory.Clear();
             entries.Clear();
             radRoles.Clear();
             direRoles.Clear();
@@ -786,6 +960,22 @@ namespace KiruyhaDraft
             return bar;
         }
 
+        private void SetFirstPick(string side)
+        {
+            if (side != "radiant" && side != "dire") return;
+            if (firstPick == side) return;
+            firstPick = side;
+            if (!hasLiveScan)
+            {
+                Dictionary<int, int> tmp = radRoles;
+                radRoles = direRoles;
+                direRoles = tmp;
+            }
+            PauseTimer();
+            ResetStepClock();
+            RenderAll();
+        }
+
         private Border BuildTimelineCard()
         {
             Border card = new Border
@@ -807,10 +997,10 @@ namespace KiruyhaDraft
 
             Border fpWrap = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(2), Margin = new Thickness(0, 0, 12, 0) };
             StackPanel fpSp = new StackPanel { Orientation = Orientation.Horizontal };
-            fpRadBtn = MakeFlatButton("1-й пик Свет", Theme.RadiantDim, Theme.Radiant, Theme.Transparent, new Thickness(9, 3, 9, 3), new CornerRadius(4), delegate { firstPick = "radiant"; RenderAll(); });
+            fpRadBtn = MakeFlatButton("1-й пик Свет", Theme.RadiantDim, Theme.Radiant, Theme.Transparent, new Thickness(9, 3, 9, 3), new CornerRadius(4), delegate { SetFirstPick("radiant"); });
             fpRadBtn.FontSize = 11.5;
             fpRadBtn.FontWeight = FontWeights.Medium;
-            fpDireBtn = MakeFlatButton("1-й пик Тьма", Theme.Transparent, Theme.Text3, Theme.Transparent, new Thickness(9, 3, 9, 3), new CornerRadius(4), delegate { firstPick = "dire"; RenderAll(); });
+            fpDireBtn = MakeFlatButton("1-й пик Тьма", Theme.Transparent, Theme.Text3, Theme.Transparent, new Thickness(9, 3, 9, 3), new CornerRadius(4), delegate { SetFirstPick("dire"); });
             fpDireBtn.FontSize = 11.5;
             fpDireBtn.FontWeight = FontWeights.Medium;
             fpSp.Children.Add(fpRadBtn);
@@ -1084,6 +1274,7 @@ namespace KiruyhaDraft
                 Foreground = Theme.Text1,
                 CaretBrush = Theme.Accent,
                 FontSize = 12.5,
+                MaxLength = 64,
                 VerticalContentAlignment = VerticalAlignment.Center
             };
             searchBox.RequestBringIntoView += delegate(object s, RequestBringIntoViewEventArgs e) { e.Handled = true; };
@@ -1138,8 +1329,21 @@ namespace KiruyhaDraft
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Focusable = false
             };
+            StackPanel gridWrap = new StackPanel { VerticalAlignment = VerticalAlignment.Top };
             heroGrid = new UniformGrid { Columns = 4, VerticalAlignment = VerticalAlignment.Top };
-            gridScroll.Content = heroGrid;
+            heroGridEmptyText = new TextBlock
+            {
+                Text = "По вашему фильтру герои не найдены.",
+                FontSize = 12,
+                Foreground = Theme.Text3,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(12, 32, 12, 32),
+                Visibility = Visibility.Collapsed
+            };
+            gridWrap.Children.Add(heroGrid);
+            gridWrap.Children.Add(heroGridEmptyText);
+            gridScroll.Content = gridWrap;
             sp.Children.Add(gridScroll);
 
             panel.Child = sp;
@@ -1302,14 +1506,17 @@ namespace KiruyhaDraft
             string q = searchQuery.Trim().ToLowerInvariant();
             string mapAttr = attrFilter == "uni" ? "all" : attrFilter;
             int curIdx = GetCurrentStepIndex();
+            string curSide = curIdx < 24 ? GetSideForStep(curIdx) : "";
+            bool curIsBan = curIdx < 24 && Sequence[curIdx].IsBan;
             List<int> sortedTaken = GetAllTakenIds().OrderBy(x => x).ToList();
             List<int> sortedPool = myPool.OrderBy(x => x).ToList();
             string sig = mapAttr + "|" + attrFilter + "|" + q + "|" +
                          string.Join(",", sortedTaken.ConvertAll(x => x.ToString()).ToArray()) + "|" +
                          string.Join(",", sortedPool.ConvertAll(x => x.ToString()).ToArray()) + "|" +
-                         curIdx;
-            if (sig == lastGridSig && heroGrid.Children.Count > 0) return;
+                         firstPick + "|" + curIdx + "|" + curSide + "|" + (curIsBan ? "1" : "0");
+            if (sig == lastGridSig && gridRenderedOnce) return;
             lastGridSig = sig;
+            gridRenderedOnce = true;
 
             if (curIdx >= 24)
             {
@@ -1351,7 +1558,7 @@ namespace KiruyhaDraft
                     if (!hit)
                     {
                         HeroProfile hp = engine.GetProfile(h);
-                        hit = hp.ru.Any(a => a.ToLowerInvariant().Contains(q));
+                        hit = hp != null && hp.ru != null && hp.ru.Any(a => a.ToLowerInvariant().Contains(q));
                     }
                     if (!hit) continue;
                 }
@@ -1369,7 +1576,9 @@ namespace KiruyhaDraft
                     ClipToBounds = true,
                     Opacity = isTaken ? 0.25 : 1.0,
                     Cursor = (isTaken || curIdx >= 24) ? Cursors.Arrow : Cursors.Hand,
-                    ToolTip = h.name + (inPool ? " (в вашем пуле • ПКМ — убрать)" : " (ПКМ — добавить в пул)")
+                    ToolTip = isTaken
+                        ? (h.name + " (уже в драфте)")
+                        : (h.name + (inPool ? " (в вашем пуле • ПКМ — убрать)" : " (ПКМ — добавить в пул)"))
                 };
 
                 Grid g = new Grid();
@@ -1398,6 +1607,23 @@ namespace KiruyhaDraft
                     tile.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; TogglePoolHero(hRef); };
                 }
                 heroGrid.Children.Add(tile);
+            }
+
+            if (heroGridEmptyText != null)
+            {
+                if (heroGrid.Children.Count == 0)
+                {
+                    heroGridEmptyText.Text = q.Length > 0
+                        ? ("По запросу «" + searchQuery.Trim() + "» герои не найдены.")
+                        : "По выбранному атрибуту герои не найдены.";
+                    heroGrid.Visibility = Visibility.Collapsed;
+                    heroGridEmptyText.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    heroGrid.Visibility = Visibility.Visible;
+                    heroGridEmptyText.Visibility = Visibility.Collapsed;
+                }
             }
 
             if (gridScroll != null && prevOffset > 0)
@@ -1821,7 +2047,7 @@ namespace KiruyhaDraft
             List<HeroData> ally = side == "radiant" ? radPicks : direPicks;
             List<HeroData> opp = side == "radiant" ? direPicks : radPicks;
             Dictionary<int, int> aRoles = side == "radiant" ? radRoles : direRoles;
-            HashSet<int> pf = (!isBan && poolOnly && myPool.Count > 0) ? myPool : null;
+            HashSet<int> pf = (!isBan && side == mySide && poolOnly && myPool.Count > 0) ? myPool : null;
 
             List<HeroRecommendation> recs = isBan
                 ? GetBanRecommendations(side, radPicks, direPicks, roleFilter, 3)
@@ -1954,7 +2180,7 @@ namespace KiruyhaDraft
                     isBan ? Theme.DireBorder : Theme.Border,
                     new Thickness(9, 3, 9, 3),
                     new CornerRadius(5),
-                    delegate { AssignHeroToCurrentStep(hid); });
+                    delegate { AssignHeroWithCooldown(hid); });
                 actBtn.FontSize = 10.5;
                 rt.Children.Add(actBtn);
                 Grid.SetColumn(rt, 2);
@@ -1964,7 +2190,45 @@ namespace KiruyhaDraft
                 Grid.SetColumn(card, i);
                 cards.Children.Add(card);
             }
-            host.Children.Add(cards);
+            if (recs.Count == 0)
+            {
+                string emptyMsg;
+                if (pf != null)
+                {
+                    emptyMsg = roleFilter >= 1
+                        ? "В вашем пуле нет свободных героев для этой позиции. Отключите «Мой пул» или выберите другую позицию."
+                        : "Все герои из вашего пула уже выбраны или забанены.";
+                }
+                else if (roleFilter >= 1)
+                {
+                    emptyMsg = "Нет свободных героев для выбранной позиции.";
+                }
+                else
+                {
+                    emptyMsg = "Нет подходящих свободных героев.";
+                }
+                Border emptyCard = new Border
+                {
+                    Background = Theme.Bg,
+                    BorderBrush = Theme.Border,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(14, 12, 14, 12)
+                };
+                emptyCard.Child = new TextBlock
+                {
+                    Text = emptyMsg,
+                    FontSize = 12,
+                    Foreground = Theme.Text3,
+                    TextAlignment = TextAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                host.Children.Add(emptyCard);
+            }
+            else
+            {
+                host.Children.Add(cards);
+            }
             actionBannerHost.Child = host;
         }
 
@@ -2229,7 +2493,7 @@ namespace KiruyhaDraft
             }
             fRow.Children.Add(chips);
 
-            if (!isBanTurn)
+            if (!isBanTurn && viewSide == mySide)
             {
                 System.Windows.Controls.Button poolBtn = MakeFlatButton(
                     myPool.Count > 0 ? ("Мой пул (" + myPool.Count + ")") : "Мой пул (ПКМ)",
@@ -2248,16 +2512,24 @@ namespace KiruyhaDraft
                 DockPanel.SetDock(poolBtn, Dock.Right);
                 fRow.Children.Add(poolBtn);
             }
-            else
+            else if (isBanTurn)
             {
                 Border bMode = new Border { Background = Theme.DireDim, BorderBrush = Theme.DireBorder, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 4, 9, 4) };
                 bMode.Child = new TextBlock { Text = "Советы на бан", FontSize = 11.5, Foreground = Theme.Dire };
                 DockPanel.SetDock(bMode, Dock.Right);
                 fRow.Children.Add(bMode);
             }
+            else
+            {
+                Border oppMode = new Border { Background = Theme.Surface2, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 4, 9, 4) };
+                oppMode.Child = new TextBlock { Text = "Сторона соперника", FontSize = 11.5, Foreground = Theme.Text3 };
+                DockPanel.SetDock(oppMode, Dock.Right);
+                fRow.Children.Add(oppMode);
+            }
             tabContent.Children.Add(fRow);
 
             List<HeroRecommendation> list;
+            bool poolApplied = false;
             if (isBanTurn)
             {
                 string banSide = GetSideForStep(curIdx);
@@ -2268,9 +2540,49 @@ namespace KiruyhaDraft
                 List<HeroData> ally = viewSide == "radiant" ? radPicks : direPicks;
                 List<HeroData> opp = viewSide == "radiant" ? direPicks : radPicks;
                 Dictionary<int, int> aRoles = viewSide == "radiant" ? radRoles : direRoles;
-                HashSet<int> pf = (poolOnly && myPool.Count > 0) ? myPool : null;
+                HashSet<int> pf = (poolOnly && viewSide == mySide && myPool.Count > 0) ? myPool : null;
+                poolApplied = (pf != null);
                 list = GetFilteredRecommendations(ally, opp, aRoles, roleFilter, curIdx == 23, 10, pf);
             }
+
+            if (list.Count == 0)
+            {
+                string emptyMsg;
+                if (poolApplied)
+                {
+                    emptyMsg = roleFilter >= 1
+                        ? "В вашем пуле нет свободных героев для этой позиции. Отключите «Мой пул» или выберите другую позицию."
+                        : "Все герои из вашего пула уже выбраны или забанены.";
+                }
+                else if (roleFilter >= 1)
+                {
+                    emptyMsg = "Нет свободных героев для выбранной позиции.";
+                }
+                else
+                {
+                    emptyMsg = "Нет подходящих свободных героев для рекомендации.";
+                }
+                Border emptyBox = new Border
+                {
+                    Background = Theme.Bg,
+                    BorderBrush = Theme.Border,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(28)
+                };
+                emptyBox.Child = new TextBlock
+                {
+                    Text = emptyMsg,
+                    FontSize = 12.5,
+                    Foreground = Theme.Text3,
+                    TextAlignment = TextAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                tabContent.Children.Add(emptyBox);
+                return;
+            }
+
+            string curTurnSide = curIdx < 24 ? GetSideForStep(curIdx) : "";
 
             Grid g2 = new Grid();
             g2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2323,10 +2635,40 @@ namespace KiruyhaDraft
                 if (curIdx < 24)
                 {
                     int hid = item.Hero.id;
-                    System.Windows.Controls.Button pk = MakeFlatButton(isBanTurn ? "Бан" : "+ В пик", isBanTurn ? Theme.DireDim : Theme.Surface2, isBanTurn ? Theme.Dire : Theme.Text1, isBanTurn ? Theme.DireBorder : Theme.Border, new Thickness(8, 3, 8, 3), new CornerRadius(5), delegate { AssignHeroToCurrentStep(hid); });
-                    pk.FontSize = 10.5;
-                    pk.Margin = new Thickness(0, 6, 0, 0);
-                    rt.Children.Add(pk);
+                    if (isBanTurn || curTurnSide == viewSide)
+                    {
+                        System.Windows.Controls.Button pk = MakeFlatButton(
+                            isBanTurn ? "Бан" : "+ В пик",
+                            isBanTurn ? Theme.DireDim : Theme.Surface2,
+                            isBanTurn ? Theme.Dire : Theme.Text1,
+                            isBanTurn ? Theme.DireBorder : Theme.Border,
+                            new Thickness(8, 3, 8, 3),
+                            new CornerRadius(5),
+                            delegate { AssignHeroWithCooldown(hid); });
+                        pk.FontSize = 10.5;
+                        pk.Margin = new Thickness(0, 6, 0, 0);
+                        rt.Children.Add(pk);
+                    }
+                    else
+                    {
+                        Border waitPill = new Border
+                        {
+                            Background = Theme.Surface1,
+                            BorderBrush = Theme.Border,
+                            BorderThickness = new Thickness(1),
+                            CornerRadius = new CornerRadius(5),
+                            Padding = new Thickness(7, 3, 7, 3),
+                            Margin = new Thickness(0, 6, 0, 0),
+                            ToolTip = "Сейчас очередь пика другой команды"
+                        };
+                        waitPill.Child = new TextBlock
+                        {
+                            Text = curTurnSide == "radiant" ? "Ход Света" : "Ход Тьмы",
+                            FontSize = 10,
+                            Foreground = Theme.Text3
+                        };
+                        rt.Children.Add(waitPill);
+                    }
                 }
                 Grid.SetColumn(rt, 2);
                 rg.Children.Add(rt);
