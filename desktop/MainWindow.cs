@@ -1197,7 +1197,7 @@ namespace KiruyhaDraft
             };
         }
 
-        public const string AppVersion = "1.5";
+        public const string AppVersion = "1.5.1";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
 
@@ -1818,6 +1818,19 @@ namespace KiruyhaDraft
             }
         }
 
+        private bool TryResolveLastPickSide(out string lpSide, out bool bothFour)
+        {
+            int rc = radiantIds.Count, dc = direIds.Count;
+            bothFour = false;
+            if (rc == 4 && dc == 4) { lpSide = viewSide; bothFour = true; return true; }
+            if (rc == 4 && dc == 5) { lpSide = "radiant"; return true; }
+            if (rc == 5 && dc == 4) { lpSide = "dire"; return true; }
+            if (rc == 4 && dc < 4 && mySide == "radiant") { lpSide = "radiant"; return true; }
+            if (dc == 4 && rc < 4 && mySide == "dire") { lpSide = "dire"; return true; }
+            lpSide = mySide;
+            return false;
+        }
+
         private void RefreshOverlay()
         {
             if (overlayWin == null) return;
@@ -1827,9 +1840,10 @@ namespace KiruyhaDraft
             List<HeroData> dire = GetTeamHeroes("dire");
             MatchupAnalysis mu = engine.AnalyzeMatchup(rad, dire, radRoles, direRoles);
 
-            int rc = radiantIds.Count, dc = direIds.Count;
-            bool isLp = (rc == 4 && dc == 4) || (rc == 4 && dc == 5) || (rc == 5 && dc == 4);
-            string side = (rc == 4 && dc == 4) ? viewSide : ((rc == 4 && dc == 5) ? "radiant" : (rc == 5 && dc == 4 ? "dire" : mySide));
+            string lpSide;
+            bool bothFour;
+            bool isLp = TryResolveLastPickSide(out lpSide, out bothFour);
+            string side = isLp ? lpSide : mySide;
             string opp = side == "radiant" ? "dire" : "radiant";
             List<HeroData> ally = GetTeamHeroes(side);
             List<HeroData> enemy = GetTeamHeroes(opp);
@@ -3859,13 +3873,9 @@ namespace KiruyhaDraft
         private void RenderLastPickBanner()
         {
             lastPickHost.Children.Clear();
-            int rc = radiantIds.Count, dc = direIds.Count;
-            bool active = false, bothFour = false;
-            string side = viewSide;
-
-            if (rc == 4 && dc == 4) { active = true; bothFour = true; side = viewSide; }
-            else if (rc == 4 && dc == 5) { active = true; side = "radiant"; }
-            else if (rc == 5 && dc == 4) { active = true; side = "dire"; }
+            string side;
+            bool bothFour;
+            bool active = TryResolveLastPickSide(out side, out bothFour);
 
             if (!active)
             {
@@ -4342,7 +4352,9 @@ namespace KiruyhaDraft
             List<HeroData> ally = GetTeamHeroes(side);
             List<HeroData> enemy = GetTeamHeroes(opp);
             Dictionary<int, int> aRoles = side == "radiant" ? radRoles : direRoles;
-            bool isLpSide = (radiantIds.Count == 4 && direIds.Count == 4) || (side == "radiant" && radiantIds.Count == 4 && direIds.Count == 5) || (side == "dire" && direIds.Count == 4 && radiantIds.Count == 5);
+            string lpSideTmp;
+            bool lpBothFourTmp;
+            bool isLpSide = TryResolveLastPickSide(out lpSideTmp, out lpBothFourTmp) && lpSideTmp == side;
             HashSet<int> pf = (poolOnly && myPool.Count > 0) ? myPool : null;
             RecommendationSet recs = engine.RecommendHeroes(ally, enemy, roleFilter, aRoles, isLpSide && roleFilter > 0, 10, pf);
             bool isFull = ally.Count >= 5;

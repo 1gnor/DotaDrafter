@@ -1597,13 +1597,14 @@ namespace KiruyhaDraft
                     }
                 }
 
+                bool fillsMissing = true;
                 if (allies.Count > 0 && allies.Count < 5)
                 {
-                    bool fills = prof.pos.Any(p => missingPos.Contains(p));
-                    if (fills) score += 2.2;
+                    fillsMissing = missingPos.Count == 0 || prof.pos.Any(p => missingPos.Contains(p));
+                    if (fillsMissing) score += 2.2;
                     else if (roleFilter == 0)
                     {
-                        score -= 2.8;
+                        score -= 14.0;
                         bad.Add(new ReasonEntry { Type = "role", Text = "Дублирует уже занятые позиции в команде" });
                     }
                 }
@@ -1659,7 +1660,14 @@ namespace KiruyhaDraft
                 });
             }
 
-            set.Good = list.OrderByDescending(x => x.Score).Take(limit).ToList();
+            List<HeroRecommendation> goodPool = list;
+            if (roleFilter == 0 && allies.Count > 0 && allies.Count < 5 && missingPos.Count > 0)
+            {
+                List<HeroRecommendation> filling = list.Where(r => r.Profile.pos.Any(p => missingPos.Contains(p))).ToList();
+                if (filling.Count >= Math.Min(limit, 3))
+                    goodPool = filling;
+            }
+            set.Good = goodPool.OrderByDescending(x => x.Score).Take(limit).ToList();
             set.Bad = list.OrderBy(x => x.Score).Take(limit).ToList();
             return set;
         }

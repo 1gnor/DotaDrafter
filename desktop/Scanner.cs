@@ -169,6 +169,7 @@ namespace KiruyhaDraft
         public HeroData Hero;
         public float[] FullVec;
         public float[] CropVec;
+        public float[] TopVec;
         public float[] GrayFullVec;
         public float[] GrayCropVec;
         public bool IsAlt;
@@ -335,10 +336,110 @@ namespace KiruyhaDraft
             entry.Hero = h;
             entry.FullVec = ExtractNormalizedVector(bmp, 0.0);
             entry.CropVec = ExtractNormalizedVector(bmp, 0.08);
+            entry.TopVec = ExtractTopNormalizedVector(bmp, 0.56);
             entry.GrayFullVec = ExtractNormalizedGrayVector(bmp, 0.0, false);
             entry.GrayCropVec = ExtractNormalizedGrayVector(bmp, 0.08, false);
             entry.IsAlt = isAlt;
             return entry;
+        }
+
+        private static float[] ExtractTopNormalizedVector(Bitmap src, double heightFraction)
+        {
+            int len = VecW * VecH * 3;
+            float[] vec = new float[len];
+            if (src == null || src.Width <= 0 || src.Height <= 0) return vec;
+            int sh = Math.Max(4, Math.Min(src.Height, (int)Math.Round(src.Height * heightFraction)));
+
+            using (Bitmap scaled = new Bitmap(VecW, VecH, PixelFormat.Format24bppRgb))
+            {
+                using (Graphics g = Graphics.FromImage(scaled))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(src, new Rectangle(0, 0, VecW, VecH), new Rectangle(0, 0, src.Width, sh), GraphicsUnit.Pixel);
+                }
+
+                BitmapData bd = scaled.LockBits(new Rectangle(0, 0, VecW, VecH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    byte[] buf = new byte[bd.Stride * VecH];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    float[] weights = new float[len];
+                    double sum = 0, wTotal = 0;
+                    int idx = 0;
+                    for (int y = 0; y < VecH; y++)
+                    {
+                        int row = y * bd.Stride;
+                        for (int x = 0; x < VecW; x++)
+                        {
+                            float b = buf[row + x * 3 + 0];
+                            float g = buf[row + x * 3 + 1];
+                            float r = buf[row + x * 3 + 2];
+                            float wt = 1f;
+                            if (x < 5 && y >= VecH - 5) wt = 0f;          // (i) badge / rank edge
+                            else if (x >= VecW - 5 && y < 5) wt = 0f;     // Dota+ level badge
+                            else if (y == 0 || y == VecH - 1) wt = 0.4f;
+
+                            vec[idx] = r; weights[idx] = wt; idx++;
+                            vec[idx] = g; weights[idx] = wt; idx++;
+                            vec[idx] = b; weights[idx] = wt; idx++;
+                            sum += (r + g + b) * wt;
+                            wTotal += 3.0 * wt;
+                        }
+                    }
+                    float mean = wTotal > 1e-4 ? (float)(sum / wTotal) : 0f;
+                    double sq = 0;
+                    for (int i = 0; i < len; i++)
+                    {
+                        float d = (vec[i] - mean) * weights[i];
+                        vec[i] = d;
+                        sq += d * d;
+                    }
+                    double norm = Math.Sqrt(sq);
+                    if (norm > 1e-4)
+                    {
+                        float inv = (float)(1.0 / norm);
+                        for (int i = 0; i < len; i++) vec[i] *= inv;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < len; i++) vec[i] = 0;
+                    }
+                }
+                finally
+                {
+                    scaled.UnlockBits(bd);
+                }
+            }
+            return vec;
+        }
+
+        private static double ComputeTopMetrics(Bitmap src, double heightFraction, out double avgSat)
+        {
+            avgSat = 0;
+            if (src == null || src.Width <= 0 || src.Height <= 0) return 0;
+            int sh = Math.Max(4, Math.Min(src.Height, (int)Math.Round(src.Height * heightFraction)));
+            int w = 16, h = 10;
+            using (Bitmap small = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+            using (Graphics g = Graphics.FromImage(small))
+            {
+                g.DrawImage(src, new Rectangle(0, 0, w, h), new Rectangle(0, 0, src.Width, sh), GraphicsUnit.Pixel);
+                double sum = 0, sq = 0, satSum = 0;
+                int n = w * h;
+                for (int y = 0; y < h; y++)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        Color c = small.GetPixel(x, y);
+                        double lum = 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
+                        sum += lum;
+                        sq += lum * lum;
+                        satSum += c.GetSaturation();
+                    }
+                }
+                double mean = sum / n;
+                avgSat = satSum / n;
+                return sq / n - mean * mean;
+            }
         }
 
         private static float[] ExtractNormalizedGrayVector(Bitmap src, double cropFraction, bool maskRedX)
@@ -603,16 +704,75 @@ namespace KiruyhaDraft
             if (rawSlotBmp == null) return new SlotMatch();
             try
             {
+                SlotMatch res;
                 using (Bitmap slotBmp = AutoTrimChrome(rawSlotBmp))
                 {
                     if (slotBmp == null) return new SlotMatch();
-                    return MatchSlotCore(slotBmp, alreadyUsed, minScore, 160.0);
+                    res = MatchSlotCore(slotBmp, alreadyUsed, minScore, 160.0);
                 }
+                // Fallback for Strategy-screen rank bar / Dota+ badge covering bottom ~44% of portrait
+                if (res.HeroId == 0)
+                {
+                    SlotMatch topRes = MatchSlotTopFallback(rawSlotBmp, alreadyUsed);
+                    if (topRes.HeroId > 0) return topRes;
+                }
+                return res;
             }
             catch
             {
                 return new SlotMatch();
             }
+        }
+
+        private SlotMatch MatchSlotTopFallback(Bitmap rawSlotBmp, HashSet<int> alreadyUsed)
+        {
+            SlotMatch result = new SlotMatch();
+            if (rawSlotBmp == null) return result;
+            double avgSat;
+            double topVar = ComputeTopMetrics(rawSlotBmp, 0.56, out avgSat);
+            // Reject blank, solid, or greyscale unrendered/hover portraits
+            if (topVar < 180.0 || avgSat < 0.18) return result;
+
+            float[] qTop = ExtractTopNormalizedVector(rawSlotBmp, 0.56);
+            List<TemplateEntry> snap;
+            lock (lk) { snap = Templates; }
+
+            double best = -1, secondDistinct = -1;
+            HeroData bestHero = null;
+            Dictionary<int, double> bestPerHero = new Dictionary<int, double>();
+
+            foreach (TemplateEntry te in snap)
+            {
+                if (te == null || te.Hero == null || te.TopVec == null) continue;
+                if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
+                double score = Dot(qTop, te.TopVec);
+                double prev;
+                if (!bestPerHero.TryGetValue(te.Hero.id, out prev) || score > prev)
+                    bestPerHero[te.Hero.id] = score;
+                if (score > best)
+                {
+                    best = score;
+                    bestHero = te.Hero;
+                }
+            }
+
+            if (bestHero != null)
+            {
+                foreach (KeyValuePair<int, double> kv in bestPerHero)
+                {
+                    if (kv.Key != bestHero.id && kv.Value > secondDistinct)
+                        secondDistinct = kv.Value;
+                }
+            }
+
+            double gap = best - Math.Max(0, secondDistinct);
+            if (bestHero != null && best >= 0.75 && gap >= 0.10)
+            {
+                result.HeroId = bestHero.id;
+                result.Name = bestHero.name;
+                result.Confidence = Math.Round(best * 100.0, 1);
+            }
+            return result;
         }
 
         public SlotMatch MatchSlotExact(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore)

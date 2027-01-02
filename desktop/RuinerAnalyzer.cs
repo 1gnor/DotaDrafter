@@ -170,6 +170,7 @@ namespace KiruyhaDraft
         public string MapHint = "";
         public List<MapPoint> MapPoints = new List<MapPoint>();
         public List<EpisodeActor> Actors = new List<EpisodeActor>();
+        public List<EpisodeActor> RawActors = new List<EpisodeActor>();
         public List<FightKillEvent> KillTimeline = new List<FightKillEvent>();
     }
 
@@ -1374,6 +1375,7 @@ namespace KiruyhaDraft
                     double sumU = 0, sumV = 0; int posCnt = 0;
                     List<MapPoint> tfPoints = new List<MapPoint>();
                     List<EpisodeActor> tfActors = new List<EpisodeActor>();
+                    List<EpisodeActor> rawTfActors = new List<EpisodeActor>();
 
                     System.Collections.ArrayList tfp = td.ContainsKey("players") ? td["players"] as System.Collections.ArrayList : null;
                     if (tfp != null)
@@ -1456,9 +1458,12 @@ namespace KiruyhaDraft
                             List<KeyValuePair<string, int>> abUses = ParseUseCounts(pd, "ability_uses", false);
                             List<KeyValuePair<string, int>> itUses = ParseUseCounts(pd, "item_uses", true);
 
-                            // Strictly include only heroes who actually participated in the fight
-                            // (damage/healing checked internally only, never displayed in UI)
-                            if (d > 0 || bb > 0 || killsCount > 0 || dmg > 0 || heal >= 400)
+                            // Store all candidates with any fight-window activity in RawActors so .dem can filter precisely by proximity/assists.
+                            // Before .dem loads, use a stricter OpenDota threshold so mid/bot laning harass doesn't show up as fight participation.
+                            bool rawCandidate = (d > 0 || bb > 0 || killsCount > 0 || dmg > 0 || heal >= 400);
+                            int odMinDmg = start < 600 ? 450 : 250;
+                            bool odIncluded = (d > 0 || bb > 0 || killsCount > 0 || dmg >= odMinDmg || heal >= 500);
+                            if (rawCandidate)
                             {
                                 string tag;
                                 if (d > 0 && bb > 0)
@@ -1472,7 +1477,7 @@ namespace KiruyhaDraft
                                 else
                                     tag = "Выжил";
 
-                                tfActors.Add(new EpisodeActor
+                                EpisodeActor actorObj = new EpisodeActor
                                 {
                                     HeroId = ap.HeroId,
                                     Hero = ap.Hero,
@@ -1486,7 +1491,9 @@ namespace KiruyhaDraft
                                     KilledHeroes = killedList,
                                     AbilityUses = abUses,
                                     ItemUses = itUses
-                                });
+                                };
+                                rawTfActors.Add(actorObj);
+                                if (odIncluded) tfActors.Add(actorObj);
                             }
                         }
                     }
@@ -1541,6 +1548,7 @@ namespace KiruyhaDraft
                             : "Нет координат смертей для этой драки",
                         MapPoints = tfPoints,
                         Actors = tfActors.OrderBy(a => a.IsRadiant ? 0 : 1).ThenByDescending(a => a.IsBad ? 1 : 0).ThenByDescending(a => a.KillsCount).ToList(),
+                        RawActors = rawTfActors.OrderBy(a => a.IsRadiant ? 0 : 1).ThenByDescending(a => a.IsBad ? 1 : 0).ThenByDescending(a => a.KillsCount).ToList(),
                         KillTimeline = tfKills
                     };
                     fightEpisodes.Add(fEp);
@@ -2464,13 +2472,80 @@ namespace KiruyhaDraft
                 }
             }
 
-            // Refresh fight/buyback map hints once .dem trajectories are loaded
+            // Refresh fight/buyback map hints and filter real fight participants via .dem proximity + combat log
             if (am.Trajectories != null && am.Trajectories.Loaded)
             {
+                const double FightProximityRadius = 0.24;
                 foreach (MatchEpisode ep in am.Episodes)
                 {
                     if (ep.Kind == "fight")
+                    {
                         ep.MapHint = "Движение героев и точный урон по киллам (из .dem)";
+
+                        List<double[]> deathPts = new List<double[]>();
+                        foreach (MapPoint mp in ep.MapPoints)
+                        {
+                            if (mp.Kind == "death") deathPts.Add(new double[] { mp.U, mp.V });
+                        }
+                        foreach (Dictionary<string, object> dk in demKills)
+                        {
+                            if (!GetBoolObj(dk, "has_pos")) continue;
+                            int dt = GetIntObj(dk, "t");
+                            if (dt < ep.TimeSec - 5 || dt > ep.EndTimeSec + 5) continue;
+                            deathPts.Add(new double[] { GetDblObj(dk, "u"), GetDblObj(dk, "v") });
+                        }
+
+                        if (deathPts.Count > 0)
+                        {
+                            HashSet<int> assisterIds = new HashSet<int>();
+                            foreach (FightKillEvent ke in ep.KillTimeline)
+                            {
+                                if (ke.KillerHero != null) assisterIds.Add(ke.KillerHero.id);
+                                if (ke.VictimHero != null) assisterIds.Add(ke.VictimHero.id);
+                                foreach (KillDamageEntry ade in ke.AssistDamageBreakdown)
+                                {
+                                    if (ade.AttackerHero != null) assisterIds.Add(ade.AttackerHero.id);
+                                }
+                            }
+
+                            List<EpisodeActor> sourceActors = (ep.RawActors != null && ep.RawActors.Count > 0) ? ep.RawActors : ep.Actors;
+                            List<EpisodeActor> filtered = new List<EpisodeActor>();
+                            foreach (EpisodeActor act in sourceActors)
+                            {
+                                if (act.DeathsCount > 0 || act.KillsCount > 0 || act.BuybacksCount > 0 || assisterIds.Contains(act.HeroId))
+                                {
+                                    filtered.Add(act);
+                                    continue;
+                                }
+                                List<TrajectorySample> track;
+                                if (!am.Trajectories.ByHeroId.TryGetValue(act.HeroId, out track) || track == null) continue;
+                                bool wasNear = false;
+                                int winStart = ep.TimeSec - 6;
+                                int winEnd = ep.EndTimeSec + 6;
+                                for (int ti = 0; ti < track.Count && !wasNear; ti++)
+                                {
+                                    TrajectorySample s = track[ti];
+                                    if (s.TimeSec < winStart) continue;
+                                    if (s.TimeSec > winEnd) break;
+                                    if (!s.Alive) continue;
+                                    for (int di = 0; di < deathPts.Count; di++)
+                                    {
+                                        double du = s.U - deathPts[di][0];
+                                        double dv = s.V - deathPts[di][1];
+                                        if (du * du + dv * dv <= FightProximityRadius * FightProximityRadius)
+                                        {
+                                            wasNear = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (wasNear) filtered.Add(act);
+                            }
+
+                            if (filtered.Count >= 2)
+                                ep.Actors = filtered;
+                        }
+                    }
                     else if (ep.Kind == "buyback")
                         ep.MapHint = "Перемещение героев показано на миникарте (из .dem)";
                 }
