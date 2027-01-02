@@ -943,22 +943,22 @@ namespace KiruyhaDraft
         private readonly Dictionary<string, Border> catChips = new Dictionary<string, Border>();
         private System.Windows.Controls.TextBox messageBox;
         private System.Windows.Controls.TextBox contactBox;
-        private System.Windows.Controls.CheckBox attachMeta;
-        private System.Windows.Controls.CheckBox attachScreenshot;
         private TextBlock countTb;
         private TextBlock statusTb;
         private System.Windows.Controls.Button sendBtn;
-        private readonly Func<string> capturePanelFn;
+        private System.Windows.Controls.Button pickImgBtn;
+        private TextBlock imgLabelTb;
+        private System.Windows.Controls.Button clearImgBtn;
+        private string attachedBase64 = "";
+        private string attachedFileName = "";
 
         public FeedbackDialog(
             Window owner,
             Func<DiscordSession> getSessionFn,
             string appVersion,
-            string currentMode,
-            Func<string> capturePanel)
+            string currentMode)
         {
             Owner = owner;
-            capturePanelFn = capturePanel;
             Title = "Обратная связь — DotaDrafter";
             Width = 480;
             SizeToContent = SizeToContent.Height;
@@ -1055,25 +1055,103 @@ namespace KiruyhaDraft
             };
             sp.Children.Add(contactBox);
 
-            attachMeta = new System.Windows.Controls.CheckBox
+            // Manual screenshot attachment row
+            WrapPanel imgRow = new WrapPanel
             {
-                Content = "Прикрепить версию (" + appVersion + ") и режим (" + currentMode + ")",
-                IsChecked = true,
+                Margin = new Thickness(0, 0, 0, 12),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            pickImgBtn = new System.Windows.Controls.Button
+            {
+                Content = "Прикрепить скриншот",
                 Foreground = Theme.Text2,
                 FontSize = 11.5,
-                Margin = new Thickness(0, 0, 0, 6)
+                Cursor = System.Windows.Input.Cursors.Hand
             };
-            sp.Children.Add(attachMeta);
+            FrameworkElementFactory pbd = new FrameworkElementFactory(typeof(Border));
+            pbd.SetValue(Border.BackgroundProperty, Theme.Transparent);
+            pbd.SetValue(Border.BorderBrushProperty, Theme.Border);
+            pbd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            pbd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            pbd.SetValue(Border.PaddingProperty, new Thickness(10, 5, 10, 5));
+            FrameworkElementFactory pcp = new FrameworkElementFactory(typeof(ContentPresenter));
+            pbd.AppendChild(pcp);
+            ControlTemplate pTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            pTpl.VisualTree = pbd;
+            pickImgBtn.Template = pTpl;
+            pickImgBtn.Click += delegate { PickScreenshotFile(); };
+            imgRow.Children.Add(pickImgBtn);
 
-            attachScreenshot = new System.Windows.Controls.CheckBox
+            System.Windows.Controls.Button pasteImgBtn = new System.Windows.Controls.Button
             {
-                Content = "Прикрепить скриншот верхней панели драфта",
-                IsChecked = false,
+                Content = "Из буфера (Ctrl+V)",
                 Foreground = Theme.Text2,
                 FontSize = 11.5,
-                Margin = new Thickness(0, 0, 0, 12)
+                Margin = new Thickness(6, 0, 0, 0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = "Вставить скриншот из буфера обмена (Win+Shift+S → Ctrl+V)"
             };
-            sp.Children.Add(attachScreenshot);
+            FrameworkElementFactory psbd = new FrameworkElementFactory(typeof(Border));
+            psbd.SetValue(Border.BackgroundProperty, Theme.Transparent);
+            psbd.SetValue(Border.BorderBrushProperty, Theme.Border);
+            psbd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            psbd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            psbd.SetValue(Border.PaddingProperty, new Thickness(10, 5, 10, 5));
+            FrameworkElementFactory pscp = new FrameworkElementFactory(typeof(ContentPresenter));
+            psbd.AppendChild(pscp);
+            ControlTemplate psTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            psTpl.VisualTree = psbd;
+            pasteImgBtn.Template = psTpl;
+            pasteImgBtn.Click += delegate { PasteScreenshotFromClipboard(); };
+            imgRow.Children.Add(pasteImgBtn);
+
+            imgLabelTb = new TextBlock
+            {
+                FontSize = 11.5,
+                Foreground = Theme.Text3,
+                Margin = new Thickness(10, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 240,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Visibility = Visibility.Collapsed
+            };
+            imgRow.Children.Add(imgLabelTb);
+
+            clearImgBtn = new System.Windows.Controls.Button
+            {
+                Content = "×",
+                Foreground = Theme.Dire,
+                FontSize = 14,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed,
+                ToolTip = "Убрать скриншот"
+            };
+            FrameworkElementFactory ccp = new FrameworkElementFactory(typeof(ContentPresenter));
+            ControlTemplate cTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            cTpl.VisualTree = ccp;
+            clearImgBtn.Template = cTpl;
+            clearImgBtn.Click += delegate
+            {
+                attachedBase64 = "";
+                attachedFileName = "";
+                UpdateAttachmentUI();
+            };
+            imgRow.Children.Add(clearImgBtn);
+            sp.Children.Add(imgRow);
+
+            // Allow Ctrl+V image paste anywhere inside FeedbackDialog (keeps normal text paste intact)
+            PreviewKeyDown += delegate(object s, System.Windows.Input.KeyEventArgs e)
+            {
+                if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+                {
+                    if (System.Windows.Clipboard.ContainsImage())
+                    {
+                        e.Handled = true;
+                        PasteScreenshotFromClipboard();
+                    }
+                }
+            };
 
             statusTb = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 10), Visibility = Visibility.Collapsed };
             sp.Children.Add(statusTb);
@@ -1095,7 +1173,7 @@ namespace KiruyhaDraft
             {
                 try
                 {
-                    string body = Uri.EscapeDataString((messageBox.Text ?? "").Trim() + (attachMeta.IsChecked == true ? ("\n\nВерсия: " + appVersion + "\nРежим: " + currentMode) : ""));
+                    string body = Uri.EscapeDataString((messageBox.Text ?? "").Trim() + "\n\nВерсия: " + appVersion + "\nРежим: " + currentMode);
                     string url = CloudSyncService.GitHubIssuesNewUrl + "?title=" + Uri.EscapeDataString("[Feedback] ") + "&body=" + body;
                     Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
                 }
@@ -1140,19 +1218,14 @@ namespace KiruyhaDraft
                 statusTb.Visibility = Visibility.Visible;
 
                 DiscordSession curSess = getSessionFn != null ? getSessionFn() : null;
-                string shotB64 = "";
-                if (attachScreenshot != null && attachScreenshot.IsChecked == true && capturePanelFn != null)
-                {
-                    try { shotB64 = capturePanelFn() ?? ""; } catch { shotB64 = ""; }
-                }
                 CloudSyncService.SendFeedbackAsync(
                     curSess,
                     selectedCategory,
                     msg,
                     (contactBox.Text ?? "").Trim(),
-                    attachMeta.IsChecked == true ? appVersion : "",
-                    attachMeta.IsChecked == true ? currentMode : "",
-                    shotB64,
+                    appVersion,
+                    currentMode,
+                    attachedBase64,
                     delegate(bool ok, string err)
                     {
                         Dispatcher.BeginInvoke((Action)delegate
@@ -1161,6 +1234,9 @@ namespace KiruyhaDraft
                             if (ok)
                             {
                                 messageBox.Text = "";
+                                attachedBase64 = "";
+                                attachedFileName = "";
+                                UpdateAttachmentUI();
                                 statusTb.Text = "Спасибо! Сообщение отправлено.";
                                 statusTb.Foreground = Theme.Radiant;
                             }
@@ -1179,6 +1255,151 @@ namespace KiruyhaDraft
             Content = shell;
         }
 
+        private void PasteScreenshotFromClipboard()
+        {
+            try
+            {
+                if (!System.Windows.Clipboard.ContainsImage())
+                {
+                    statusTb.Text = "В буфере обмена нет изображения.";
+                    statusTb.Foreground = Theme.Dire;
+                    statusTb.Visibility = Visibility.Visible;
+                    return;
+                }
+                System.Windows.Media.Imaging.BitmapSource bsrc = System.Windows.Clipboard.GetImage();
+                if (bsrc == null) return;
+                byte[] jpgBytes;
+                using (MemoryStream pngMs = new MemoryStream())
+                {
+                    System.Windows.Media.Imaging.PngBitmapEncoder enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                    enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bsrc));
+                    enc.Save(pngMs);
+                    pngMs.Position = 0;
+                    using (System.Drawing.Image src = System.Drawing.Image.FromStream(pngMs))
+                    {
+                        jpgBytes = CompressImageObjToJpeg(src, 240000);
+                    }
+                }
+                if (jpgBytes == null || jpgBytes.Length == 0)
+                {
+                    statusTb.Text = "Не удалось сжать скриншот из буфера.";
+                    statusTb.Foreground = Theme.Dire;
+                    statusTb.Visibility = Visibility.Visible;
+                    return;
+                }
+                attachedBase64 = Convert.ToBase64String(jpgBytes);
+                attachedFileName = "screenshot.jpg (" + Math.Max(1, jpgBytes.Length / 1024) + " КБ)";
+                statusTb.Visibility = Visibility.Collapsed;
+                UpdateAttachmentUI();
+            }
+            catch (Exception ex)
+            {
+                statusTb.Text = "Ошибка вставки из буфера: " + ex.Message;
+                statusTb.Foreground = Theme.Dire;
+                statusTb.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void PickScreenshotFile()
+        {
+            Microsoft.Win32.OpenFileDialog ofd = new Microsoft.Win32.OpenFileDialog();
+            ofd.Title = "Выберите скриншот";
+            ofd.Filter = "Изображения (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|Все файлы (*.*)|*.*";
+            if (ofd.ShowDialog(this) != true) return;
+            try
+            {
+                byte[] jpgBytes = CompressImageToJpeg(ofd.FileName, 240000);
+                if (jpgBytes == null || jpgBytes.Length == 0)
+                {
+                    statusTb.Text = "Не удалось сжать изображение (попробуйте файл поменьше).";
+                    statusTb.Foreground = Theme.Dire;
+                    statusTb.Visibility = Visibility.Visible;
+                    return;
+                }
+                attachedBase64 = Convert.ToBase64String(jpgBytes);
+                attachedFileName = System.IO.Path.GetFileName(ofd.FileName) + " (" + Math.Max(1, jpgBytes.Length / 1024) + " КБ)";
+                statusTb.Visibility = Visibility.Collapsed;
+                UpdateAttachmentUI();
+            }
+            catch (Exception ex)
+            {
+                statusTb.Text = "Ошибка чтения файла: " + ex.Message;
+                statusTb.Foreground = Theme.Dire;
+                statusTb.Visibility = Visibility.Visible;
+            }
+        }
+
+        private static byte[] CompressImageToJpeg(string path, int maxBytes)
+        {
+            using (System.Drawing.Image src = System.Drawing.Image.FromFile(path))
+            {
+                return CompressImageObjToJpeg(src, maxBytes);
+            }
+        }
+
+        private static byte[] CompressImageObjToJpeg(System.Drawing.Image src, int maxBytes)
+        {
+            System.Drawing.Imaging.ImageCodecInfo jpgCodec = null;
+            foreach (System.Drawing.Imaging.ImageCodecInfo c in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
+            {
+                if (c.MimeType == "image/jpeg") { jpgCodec = c; break; }
+            }
+            int[] maxWidths = new int[] { 1600, 1280, 1024, 800 };
+            long[] qualities = new long[] { 80L, 68L, 55L };
+            for (int wi = 0; wi < maxWidths.Length; wi++)
+            {
+                int outW = Math.Min(maxWidths[wi], src.Width);
+                int outH = Math.Max(1, (int)Math.Round(src.Height * (outW / (double)src.Width)));
+                using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                {
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.Clear(System.Drawing.Color.Black);
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(src, 0, 0, outW, outH);
+                    }
+                    for (int qi = 0; qi < qualities.Length; qi++)
+                    {
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            if (jpgCodec != null)
+                            {
+                                System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1);
+                                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, qualities[qi]);
+                                bmp.Save(ms, jpgCodec, ep);
+                            }
+                            else
+                            {
+                                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
+                            }
+                            byte[] data = ms.ToArray();
+                            if (data.Length <= maxBytes) return data;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private void UpdateAttachmentUI()
+        {
+            bool has = !string.IsNullOrEmpty(attachedBase64);
+            if (imgLabelTb != null)
+            {
+                imgLabelTb.Text = attachedFileName;
+                imgLabelTb.Foreground = has ? Theme.Radiant : Theme.Text3;
+                imgLabelTb.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (clearImgBtn != null)
+            {
+                clearImgBtn.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (pickImgBtn != null)
+            {
+                pickImgBtn.Content = has ? "Заменить скриншот" : "Прикрепить скриншот";
+            }
+        }
+
         private void UpdateCatChips()
         {
             foreach (var kv in catChips)
@@ -1188,10 +1409,6 @@ namespace KiruyhaDraft
                 kv.Value.BorderBrush = active ? Theme.AccentBorder : Theme.Border;
                 TextBlock tb = kv.Value.Child as TextBlock;
                 if (tb != null) tb.Foreground = active ? Theme.Accent : Theme.Text2;
-            }
-            if (attachScreenshot != null && selectedCategory == "recognition")
-            {
-                attachScreenshot.IsChecked = true;
             }
         }
     }

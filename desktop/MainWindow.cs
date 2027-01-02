@@ -1037,7 +1037,7 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        public const string AppVersion = "1.3";
+        public const string AppVersion = "1.3.1";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
 
@@ -2180,12 +2180,7 @@ namespace KiruyhaDraft
         private void OpenFeedbackDialog()
         {
             string mode = cmDemoActive ? "Captains Mode" : "All Pick";
-            FeedbackDialog dlg = new FeedbackDialog(
-                this,
-                delegate { return discordSession; },
-                AppVersion,
-                mode,
-                delegate { return ScreenCapture.CaptureDraftHeaderJpegBase64(cal); });
+            FeedbackDialog dlg = new FeedbackDialog(this, delegate { return discordSession; }, AppVersion, mode);
             dlg.ShowDialog();
         }
 
@@ -2461,15 +2456,21 @@ namespace KiruyhaDraft
             brandText.Children.Add(verTb);
             brand.Children.Add(brandText);
 
-            System.Windows.Controls.Button cmDemoBtn = MakeFlatButton("CaptainsMode(Demo)", Theme.AccentDim, Theme.Accent, Theme.AccentBorder, new Thickness(10, 5, 10, 5), new CornerRadius(8), delegate { ToggleCaptainsModeDemo(true); });
-            cmDemoBtn.FontSize = 11.5;
+            Border modeSeg = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(2), Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            StackPanel modeSegSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            Border apActive = new Border { Background = Theme.Surface3, CornerRadius = new CornerRadius(6), Padding = new Thickness(11, 5, 11, 5) };
+            apActive.Child = new TextBlock { Text = "All Pick", FontSize = 12, FontWeight = FontWeights.Medium, Foreground = Theme.Accent };
+            modeSegSp.Children.Add(apActive);
+
+            System.Windows.Controls.Button cmDemoBtn = MakeFlatButton("CaptainsMode(Demo)", Theme.Transparent, Theme.Text2, Theme.Transparent, new Thickness(11, 5, 11, 5), new CornerRadius(6), delegate { ToggleCaptainsModeDemo(true); });
+            cmDemoBtn.FontSize = 12;
             cmDemoBtn.FontWeight = FontWeights.Medium;
-            cmDemoBtn.Margin = new Thickness(14, 0, 0, 0);
-            cmDemoBtn.VerticalAlignment = VerticalAlignment.Center;
             cmDemoBtn.ToolTip = "Открыть демо-режим Captains Mode (порядок 7.34+, 14 банов, 10 пиков, таймеры и советы)";
-            cmDemoBtn.MouseEnter += delegate { cmDemoBtn.Background = Theme.Surface3; cmDemoBtn.BorderBrush = Theme.Accent; };
-            cmDemoBtn.MouseLeave += delegate { cmDemoBtn.Background = Theme.AccentDim; cmDemoBtn.BorderBrush = Theme.AccentBorder; };
-            brand.Children.Add(cmDemoBtn);
+            cmDemoBtn.MouseEnter += delegate { cmDemoBtn.Background = Theme.Surface2; cmDemoBtn.Foreground = Theme.Text1; };
+            cmDemoBtn.MouseLeave += delegate { cmDemoBtn.Background = Theme.Transparent; cmDemoBtn.Foreground = Theme.Text2; };
+            modeSegSp.Children.Add(cmDemoBtn);
+            modeSeg.Child = modeSegSp;
+            brand.Children.Add(modeSeg);
 
             DockPanel.SetDock(brand, Dock.Left);
             dp.Children.Add(brand);
