@@ -101,8 +101,18 @@ namespace KiruyhaDraft
         public const string DefaultSyncApiBaseUrl = "https://dotadrafter-sync.konokeenkokirill08.workers.dev";
         public const string GitHubIssuesNewUrl = "https://github.com/1gnor/DotaDrafter/issues/new";
 
+        private const int MaxHttpResponseBytes = 2 * 1024 * 1024;
         private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("DotaDrafter.DiscordSession.v1");
         private static readonly object SessionLock = new object();
+        private static readonly object refreshLock = new object();
+        private static readonly object pushLock = new object();
+        private static int sessionGeneration = 0;
+        private static long pushSequence = 0;
+
+        public static int GetSessionGeneration()
+        {
+            return Thread.VolatileRead(ref sessionGeneration);
+        }
 
         public static string GetAppDir()
         {
@@ -189,6 +199,65 @@ namespace KiruyhaDraft
             }
         }
 
+        private static void SaveSessionCore(DiscordSession session)
+        {
+            string path = GetSessionPath();
+            string dir = System.IO.Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            byte[] raw = Encoding.UTF8.GetBytes(js.Serialize(session));
+            byte[] enc = ProtectedData.Protect(raw, DpapiEntropy, DataProtectionScope.CurrentUser);
+            string tmpPath = path + ".tmp";
+            File.WriteAllBytes(tmpPath, enc);
+            try
+            {
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        File.Replace(tmpPath, path, null);
+                    }
+                    catch
+                    {
+                        File.Copy(tmpPath, path, true);
+                        try { File.Delete(tmpPath); } catch { }
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        File.Move(tmpPath, path);
+                    }
+                    catch
+                    {
+                        File.Copy(tmpPath, path, true);
+                        try { File.Delete(tmpPath); } catch { }
+                    }
+                }
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+        }
+
+        private static bool SaveSessionIfGeneration(DiscordSession session, int expectedGen)
+        {
+            lock (SessionLock)
+            {
+                if (expectedGen != Thread.VolatileRead(ref sessionGeneration)) return false;
+                try
+                {
+                    if (session == null) return false;
+                    SaveSessionCore(session);
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
         public static void SaveSession(DiscordSession session)
         {
             lock (SessionLock)
@@ -200,10 +269,7 @@ namespace KiruyhaDraft
                         ClearSession();
                         return;
                     }
-                    JavaScriptSerializer js = new JavaScriptSerializer();
-                    byte[] raw = Encoding.UTF8.GetBytes(js.Serialize(session));
-                    byte[] enc = ProtectedData.Protect(raw, DpapiEntropy, DataProtectionScope.CurrentUser);
-                    File.WriteAllBytes(GetSessionPath(), enc);
+                    SaveSessionCore(session);
                 }
                 catch { }
             }
@@ -213,12 +279,84 @@ namespace KiruyhaDraft
         {
             lock (SessionLock)
             {
+                Interlocked.Increment(ref sessionGeneration);
                 try
                 {
                     string path = GetSessionPath();
                     if (File.Exists(path)) File.Delete(path);
+                    string tmpPath = path + ".tmp";
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
                 }
                 catch { }
+            }
+        }
+
+        private static bool IsCancelled(ManualResetEvent cancelEvent)
+        {
+            if (cancelEvent == null) return false;
+            try { return cancelEvent.WaitOne(0); }
+            catch (ObjectDisposedException) { return true; }
+        }
+
+        private static long ParseExpiresIn(Dictionary<string, object> tok, long defaultSec)
+        {
+            if (tok == null || !tok.ContainsKey("expires_in") || tok["expires_in"] == null) return defaultSec;
+            object raw = tok["expires_in"];
+            if (raw is bool) return defaultSec;
+            string s = Convert.ToString(raw, System.Globalization.CultureInfo.InvariantCulture);
+            long val;
+            if (long.TryParse(s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out val))
+            {
+                if (val > 0 && val <= 31536000L) return val;
+                return defaultSec;
+            }
+            double dval;
+            if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dval))
+            {
+                if (!double.IsNaN(dval) && !double.IsInfinity(dval) && dval > 0 && dval <= 31536000.0) return (long)dval;
+            }
+            return defaultSec;
+        }
+
+        private static string GetAccessTokenSnapshot(DiscordSession session)
+        {
+            lock (refreshLock)
+            {
+                return session != null ? (session.AccessToken ?? "") : "";
+            }
+        }
+
+        private static string ReadStreamLimited(Stream rs, int maxBytes, out bool truncated)
+        {
+            truncated = false;
+            if (rs == null) return "";
+            byte[] buf = new byte[8192];
+            using (MemoryStream ms = new MemoryStream())
+            {
+                int total = 0;
+                while (true)
+                {
+                    int remaining = maxBytes - total;
+                    int toRead = Math.Min(buf.Length, remaining + 1);
+                    if (toRead <= 0)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    int n = rs.Read(buf, 0, toRead);
+                    if (n <= 0) break;
+                    if (total + n > maxBytes)
+                    {
+                        if (remaining > 0) ms.Write(buf, 0, remaining);
+                        truncated = true;
+                        break;
+                    }
+                    ms.Write(buf, 0, n);
+                    total += n;
+                }
+                string text = Encoding.UTF8.GetString(ms.ToArray());
+                if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+                return text;
             }
         }
 
@@ -246,23 +384,41 @@ namespace KiruyhaDraft
             try
             {
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (Stream rs = resp.GetResponseStream())
-                using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
                 {
                     statusCode = (int)resp.StatusCode;
-                    return sr.ReadToEnd();
+                    using (Stream rs = resp.GetResponseStream())
+                    {
+                        if (rs == null) return "";
+                        bool truncated;
+                        string text = ReadStreamLimited(rs, MaxHttpResponseBytes, out truncated);
+                        if (truncated)
+                        {
+                            try { req.Abort(); } catch { }
+                            throw new IOException("Ответ сервера превышает допустимый размер.");
+                        }
+                        return text;
+                    }
                 }
             }
             catch (WebException wex)
             {
-                HttpWebResponse errResp = wex.Response as HttpWebResponse;
-                if (errResp != null)
+                using (WebResponse rawResp = wex.Response)
                 {
-                    statusCode = (int)errResp.StatusCode;
-                    using (Stream rs = errResp.GetResponseStream())
-                    using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                    HttpWebResponse errResp = rawResp as HttpWebResponse;
+                    if (errResp != null)
                     {
-                        return sr.ReadToEnd();
+                        statusCode = (int)errResp.StatusCode;
+                        using (Stream rs = errResp.GetResponseStream())
+                        {
+                            if (rs == null) return "";
+                            bool truncated;
+                            string text = ReadStreamLimited(rs, MaxHttpResponseBytes, out truncated);
+                            if (truncated)
+                            {
+                                try { req.Abort(); } catch { }
+                            }
+                            return text;
+                        }
                     }
                 }
                 throw;
@@ -280,8 +436,14 @@ namespace KiruyhaDraft
                 if (string.IsNullOrEmpty(pairs[i])) continue;
                 int eq = pairs[i].IndexOf('=');
                 if (eq < 0) continue;
-                string k = Uri.UnescapeDataString(pairs[i].Substring(0, eq).Replace('+', ' '));
-                string v = Uri.UnescapeDataString(pairs[i].Substring(eq + 1).Replace('+', ' '));
+                string k;
+                string v;
+                try
+                {
+                    k = Uri.UnescapeDataString(pairs[i].Substring(0, eq).Replace('+', ' '));
+                    v = Uri.UnescapeDataString(pairs[i].Substring(eq + 1).Replace('+', ' '));
+                }
+                catch { continue; }
                 map[k] = v;
             }
             return map;
@@ -315,11 +477,18 @@ namespace KiruyhaDraft
 
         public static void SignInWithDiscordAsync(ManualResetEvent cancelEvent, Action<DiscordSession, string> callback)
         {
+            int gen = Thread.VolatileRead(ref sessionGeneration);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 TcpListener listener = null;
                 try
                 {
+                    if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
+                        return;
+                    }
+
                     byte[] vBytes = new byte[32];
                     byte[] sBytes = new byte[18];
                     using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
@@ -363,7 +532,7 @@ namespace KiruyhaDraft
 
                     while (DateTime.UtcNow < deadline)
                     {
-                        if (cancelEvent != null && cancelEvent.WaitOne(0))
+                        if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
                         {
                             if (callback != null) callback(null, "Вход отменён.");
                             return;
@@ -373,62 +542,93 @@ namespace KiruyhaDraft
                             Thread.Sleep(80);
                             continue;
                         }
-                        using (TcpClient client = listener.AcceptTcpClient())
+                        try
                         {
-                            client.ReceiveTimeout = 5000;
-                            client.SendTimeout = 5000;
-                            using (NetworkStream ns = client.GetStream())
+                            using (TcpClient client = listener.AcceptTcpClient())
                             {
-                                byte[] buf = new byte[4096];
-                                int read = 0;
-                                try { read = ns.Read(buf, 0, buf.Length); } catch { read = 0; }
-                                if (read <= 0) continue;
-                                string reqText = Encoding.ASCII.GetString(buf, 0, read);
-                                int lineEnd = reqText.IndexOf('\n');
-                                string firstLine = lineEnd > 0 ? reqText.Substring(0, lineEnd).Trim() : reqText.Trim();
-                                string[] parts = firstLine.Split(' ');
-                                if (parts.Length < 2)
+                                client.ReceiveTimeout = 5000;
+                                client.SendTimeout = 5000;
+                                using (NetworkStream ns = client.GetStream())
                                 {
-                                    WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Некорректный запрос.", false));
-                                    continue;
-                                }
-                                string target = parts[1];
-                                if (!target.StartsWith("/callback", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    byte[] nf = Encoding.UTF8.GetBytes("Not Found");
-                                    string h = "HTTP/1.1 404 Not Found\r\nContent-Length: " + nf.Length + "\r\nConnection: close\r\n\r\n";
-                                    byte[] hb = Encoding.ASCII.GetBytes(h);
-                                    ns.Write(hb, 0, hb.Length);
-                                    ns.Write(nf, 0, nf.Length);
-                                    continue;
-                                }
+                                    byte[] buf = new byte[4096];
+                                    int totalRead = 0;
+                                    int lineEnd = -1;
+                                    while (totalRead < buf.Length)
+                                    {
+                                        int n = ns.Read(buf, totalRead, buf.Length - totalRead);
+                                        if (n <= 0) break;
+                                        totalRead += n;
+                                        for (int i = 0; i < totalRead - 1; i++)
+                                        {
+                                            if (buf[i] == '\r' && buf[i + 1] == '\n')
+                                            {
+                                                lineEnd = i;
+                                                break;
+                                            }
+                                        }
+                                        if (lineEnd >= 0) break;
+                                    }
+                                    if (totalRead <= 0) continue;
+                                    if (lineEnd < 0)
+                                    {
+                                        try { WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Некорректный или слишком длинный запрос.", false)); } catch { }
+                                        continue;
+                                    }
+                                    string firstLine = Encoding.ASCII.GetString(buf, 0, lineEnd).Trim();
+                                    string[] parts = firstLine.Split(' ');
+                                    if (parts.Length < 2)
+                                    {
+                                        WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Некорректный запрос.", false));
+                                        continue;
+                                    }
+                                    string target = parts[1];
+                                    int qIdx = target.IndexOf('?');
+                                    string reqPath = qIdx >= 0 ? target.Substring(0, qIdx) : target;
+                                    if (!string.Equals(reqPath, "/callback", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        byte[] nf = Encoding.UTF8.GetBytes("Not Found");
+                                        string h = "HTTP/1.1 404 Not Found\r\nContent-Length: " + nf.Length + "\r\nConnection: close\r\n\r\n";
+                                        byte[] hb = Encoding.ASCII.GetBytes(h);
+                                        ns.Write(hb, 0, hb.Length);
+                                        ns.Write(nf, 0, nf.Length);
+                                        ns.Flush();
+                                        continue;
+                                    }
 
-                                int qIdx = target.IndexOf('?');
-                                Dictionary<string, string> q = ParseQuery(qIdx >= 0 ? target.Substring(qIdx) : "");
-                                string retState = q.ContainsKey("state") ? q["state"] : "";
-                                if (!FixedTimeEquals(retState, state))
-                                {
-                                    oauthError = "Ошибка проверки безопасности (state). Повторите вход.";
-                                    WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка безопасности", oauthError, false));
-                                    break;
+                                    Dictionary<string, string> q = ParseQuery(qIdx >= 0 ? target.Substring(qIdx) : "");
+                                    string retState = q.ContainsKey("state") ? q["state"] : "";
+                                    if (!FixedTimeEquals(retState, state))
+                                    {
+                                        WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка безопасности", "Ошибка проверки безопасности (state). Повторите вход.", false));
+                                        continue;
+                                    }
+                                    if (q.ContainsKey("error"))
+                                    {
+                                        oauthError = q.ContainsKey("error_description") ? q["error_description"] : q["error"];
+                                        try { WriteHttpHtml(ns, "200 OK", BuildBrowserHtml("Вход отменён", "Вы отменили авторизацию в Discord. Вернитесь в DotaDrafter.", false)); } catch { }
+                                        break;
+                                    }
+                                    if (q.ContainsKey("code") && !string.IsNullOrEmpty(q["code"]))
+                                    {
+                                        code = q["code"];
+                                        try { WriteHttpHtml(ns, "200 OK", BuildBrowserHtml("Вход выполнен", "Аккаунт Discord подключён к DotaDrafter. Эту вкладку можно закрыть.", true)); } catch { }
+                                        break;
+                                    }
+                                    WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Discord не вернул код авторизации.", false));
                                 }
-                                if (q.ContainsKey("error"))
-                                {
-                                    oauthError = q.ContainsKey("error_description") ? q["error_description"] : q["error"];
-                                    WriteHttpHtml(ns, "200 OK", BuildBrowserHtml("Вход отменён", "Вы отменили авторизацию в Discord. Вернитесь в DotaDrafter.", false));
-                                    break;
-                                }
-                                if (q.ContainsKey("code") && !string.IsNullOrEmpty(q["code"]))
-                                {
-                                    code = q["code"];
-                                    WriteHttpHtml(ns, "200 OK", BuildBrowserHtml("Вход выполнен", "Аккаунт Discord подключён к DotaDrafter. Эту вкладку можно закрыть.", true));
-                                    break;
-                                }
-                                WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Discord не вернул код авторизации.", false));
                             }
+                        }
+                        catch
+                        {
+                            continue;
                         }
                     }
 
+                    if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
+                        return;
+                    }
                     if (!string.IsNullOrEmpty(oauthError))
                     {
                         if (callback != null) callback(null, oauthError);
@@ -449,30 +649,54 @@ namespace KiruyhaDraft
 
                     int stCode;
                     string tokBody = HttpRequest(DiscordTokenUrl, "POST", form, "application/x-www-form-urlencoded", null, 15000, out stCode);
+                    if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
+                        return;
+                    }
+                    if (stCode < 200 || stCode >= 300)
+                    {
+                        string msg = "Не удалось получить токен Discord (HTTP " + stCode + "). Убедитесь, что в Discord OAuth2 включён Public Client и добавлен Redirect URI " + RedirectUri;
+                        if (callback != null) callback(null, msg);
+                        return;
+                    }
                     JavaScriptSerializer js = new JavaScriptSerializer();
-                    Dictionary<string, object> tok = js.Deserialize<Dictionary<string, object>>(tokBody);
-                    if (stCode < 200 || stCode >= 300 || tok == null || !tok.ContainsKey("access_token"))
+                    Dictionary<string, object> tok = null;
+                    try { tok = js.Deserialize<Dictionary<string, object>>(tokBody); } catch { tok = null; }
+                    string accessToken = (tok != null && tok.ContainsKey("access_token") && tok["access_token"] != null) ? Convert.ToString(tok["access_token"]) : "";
+                    if (string.IsNullOrEmpty(accessToken))
                     {
                         string msg = "Не удалось получить токен Discord (HTTP " + stCode + "). Убедитесь, что в Discord OAuth2 включён Public Client и добавлен Redirect URI " + RedirectUri;
                         if (callback != null) callback(null, msg);
                         return;
                     }
 
-                    string accessToken = Convert.ToString(tok["access_token"]);
-                    string refreshToken = tok.ContainsKey("refresh_token") ? Convert.ToString(tok["refresh_token"]) : "";
-                    long expiresIn = tok.ContainsKey("expires_in") ? Convert.ToInt64(tok["expires_in"]) : 604800;
+                    string refreshToken = (tok.ContainsKey("refresh_token") && tok["refresh_token"] != null) ? Convert.ToString(tok["refresh_token"]) : "";
+                    long expiresIn = ParseExpiresIn(tok, 604800);
 
                     int meCode;
                     string meBody = HttpRequest(DiscordMeUrl, "GET", null, null, accessToken, 12000, out meCode);
+                    if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
+                        return;
+                    }
                     if (meCode < 200 || meCode >= 300)
                     {
                         if (callback != null) callback(null, "Не удалось получить профиль Discord (HTTP " + meCode + ").");
                         return;
                     }
-                    DiscordUserInfo user = js.Deserialize<DiscordUserInfo>(meBody);
+                    DiscordUserInfo user = null;
+                    try { user = js.Deserialize<DiscordUserInfo>(meBody); } catch { user = null; }
                     if (user == null || string.IsNullOrEmpty(user.id))
                     {
                         if (callback != null) callback(null, "Пустой профиль Discord.");
+                        return;
+                    }
+
+                    if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
                         return;
                     }
 
@@ -481,7 +705,16 @@ namespace KiruyhaDraft
                     session.RefreshToken = refreshToken;
                     session.ExpiresAtUnix = NowUnix() + expiresIn;
                     session.User = user;
-                    SaveSession(session);
+                    if (!SaveSessionIfGeneration(session, gen))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
+                        return;
+                    }
+                    if (IsCancelled(cancelEvent) || gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, "Вход отменён.");
+                        return;
+                    }
                     if (callback != null) callback(session, "");
                 }
                 catch (Exception ex)
@@ -495,7 +728,7 @@ namespace KiruyhaDraft
             });
         }
 
-        private static bool EnsureValidAccessToken(DiscordSession session, out string err)
+        private static bool EnsureValidAccessToken(DiscordSession session, int expectedGen, string failedAccessToken, out string err)
         {
             err = "";
             if (session == null || string.IsNullOrEmpty(session.AccessToken))
@@ -503,43 +736,106 @@ namespace KiruyhaDraft
                 err = "Не выполнен вход в Discord.";
                 return false;
             }
-            if (session.ExpiresAtUnix > NowUnix() + 300) return true;
-            if (string.IsNullOrEmpty(session.RefreshToken)) return true;
-
-            try
+            if (expectedGen != Thread.VolatileRead(ref sessionGeneration))
             {
-                string form =
-                    "client_id=" + Uri.EscapeDataString(DiscordClientId) +
-                    "&grant_type=refresh_token" +
-                    "&refresh_token=" + Uri.EscapeDataString(session.RefreshToken);
-                int code;
-                string body = HttpRequest(DiscordTokenUrl, "POST", form, "application/x-www-form-urlencoded", null, 12000, out code);
-                if (code >= 200 && code < 300)
+                err = "Сессия Discord завершена.";
+                return false;
+            }
+
+            lock (refreshLock)
+            {
+                if (expectedGen != Thread.VolatileRead(ref sessionGeneration))
                 {
-                    JavaScriptSerializer js = new JavaScriptSerializer();
-                    Dictionary<string, object> tok = js.Deserialize<Dictionary<string, object>>(body);
-                    if (tok != null && tok.ContainsKey("access_token"))
+                    err = "Сессия Discord завершена.";
+                    return false;
+                }
+                if (string.IsNullOrEmpty(session.AccessToken))
+                {
+                    err = "Не выполнен вход в Discord.";
+                    return false;
+                }
+
+                long now = NowUnix();
+                if (failedAccessToken != null)
+                {
+                    if (session.AccessToken != failedAccessToken && session.ExpiresAtUnix > now + 60)
                     {
-                        session.AccessToken = Convert.ToString(tok["access_token"]);
-                        if (tok.ContainsKey("refresh_token")) session.RefreshToken = Convert.ToString(tok["refresh_token"]);
-                        long expiresIn = tok.ContainsKey("expires_in") ? Convert.ToInt64(tok["expires_in"]) : 604800;
-                        session.ExpiresAtUnix = NowUnix() + expiresIn;
-                        SaveSession(session);
                         return true;
                     }
                 }
-                err = "Сессия Discord истекла. Войдите заново.";
-                return false;
-            }
-            catch (Exception ex)
-            {
-                err = "Не удалось обновить токен Discord: " + ex.Message;
-                return false;
+                else
+                {
+                    if (session.ExpiresAtUnix > now + 300) return true;
+                }
+
+                if (string.IsNullOrEmpty(session.RefreshToken))
+                {
+                    if (failedAccessToken != null)
+                    {
+                        err = "Сессия Discord недействительна. Войдите заново.";
+                        return false;
+                    }
+                    if (session.ExpiresAtUnix <= now)
+                    {
+                        err = "Сессия Discord истекла. Войдите заново.";
+                        return false;
+                    }
+                    return true;
+                }
+
+                try
+                {
+                    string form =
+                        "client_id=" + Uri.EscapeDataString(DiscordClientId) +
+                        "&grant_type=refresh_token" +
+                        "&refresh_token=" + Uri.EscapeDataString(session.RefreshToken);
+                    int code;
+                    string body = HttpRequest(DiscordTokenUrl, "POST", form, "application/x-www-form-urlencoded", null, 12000, out code);
+                    if (expectedGen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        err = "Сессия Discord завершена.";
+                        return false;
+                    }
+                    if (code >= 200 && code < 300)
+                    {
+                        JavaScriptSerializer js = new JavaScriptSerializer();
+                        Dictionary<string, object> tok = null;
+                        try { tok = js.Deserialize<Dictionary<string, object>>(body); } catch { tok = null; }
+                        string newAccess = (tok != null && tok.ContainsKey("access_token") && tok["access_token"] != null) ? Convert.ToString(tok["access_token"]) : "";
+                        if (!string.IsNullOrEmpty(newAccess))
+                        {
+                            string newRefresh = (tok.ContainsKey("refresh_token") && tok["refresh_token"] != null) ? Convert.ToString(tok["refresh_token"]) : "";
+                            long expiresIn = ParseExpiresIn(tok, 604800);
+                            if (expectedGen != Thread.VolatileRead(ref sessionGeneration))
+                            {
+                                err = "Сессия Discord завершена.";
+                                return false;
+                            }
+                            session.AccessToken = newAccess;
+                            if (!string.IsNullOrEmpty(newRefresh)) session.RefreshToken = newRefresh;
+                            session.ExpiresAtUnix = NowUnix() + expiresIn;
+                            if (!SaveSessionIfGeneration(session, expectedGen))
+                            {
+                                err = "Сессия Discord завершена.";
+                                return false;
+                            }
+                            return true;
+                        }
+                    }
+                    err = "Сессия Discord истекла. Войдите заново.";
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    err = "Не удалось обновить токен Discord: " + ex.Message;
+                    return false;
+                }
             }
         }
 
         public static void PullSettingsAsync(DiscordSession session, Action<SyncedSettings, DiscordUserInfo, string> callback)
         {
+            int gen = Thread.VolatileRead(ref sessionGeneration);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string api = GetApiBaseUrl();
@@ -549,15 +845,40 @@ namespace KiruyhaDraft
                     return;
                 }
                 string err;
-                if (!EnsureValidAccessToken(session, out err))
+                if (!EnsureValidAccessToken(session, gen, null, out err))
                 {
                     if (callback != null) callback(null, null, err);
                     return;
                 }
                 try
                 {
+                    string usedToken = GetAccessTokenSnapshot(session);
                     int code;
-                    string body = HttpRequest(api + "/v1/settings", "GET", null, null, session.AccessToken, 10000, out code);
+                    string body = HttpRequest(api + "/v1/settings", "GET", null, null, usedToken, 10000, out code);
+                    if (gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, null, "Сессия Discord завершена.");
+                        return;
+                    }
+                    if (code == 401 && session != null && !string.IsNullOrEmpty(session.RefreshToken))
+                    {
+                        string rErr;
+                        if (EnsureValidAccessToken(session, gen, usedToken, out rErr))
+                        {
+                            usedToken = GetAccessTokenSnapshot(session);
+                            body = HttpRequest(api + "/v1/settings", "GET", null, null, usedToken, 10000, out code);
+                            if (gen != Thread.VolatileRead(ref sessionGeneration))
+                            {
+                                if (callback != null) callback(null, null, "Сессия Discord завершена.");
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            if (callback != null) callback(null, null, rErr);
+                            return;
+                        }
+                    }
                     if (code == 401)
                     {
                         if (callback != null) callback(null, null, "Сессия Discord недействительна. Войдите заново.");
@@ -569,13 +890,27 @@ namespace KiruyhaDraft
                         return;
                     }
                     JavaScriptSerializer js = new JavaScriptSerializer();
-                    Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
+                    Dictionary<string, object> root = null;
                     SyncedSettings settings = null;
                     DiscordUserInfo u = null;
-                    if (root != null && root.ContainsKey("user") && root["user"] != null)
-                        u = js.Deserialize<DiscordUserInfo>(js.Serialize(root["user"]));
-                    if (root != null && root.ContainsKey("settings") && root["settings"] != null)
-                        settings = js.Deserialize<SyncedSettings>(js.Serialize(root["settings"]));
+                    try
+                    {
+                        root = js.Deserialize<Dictionary<string, object>>(body);
+                        if (root != null && root.ContainsKey("user") && root["user"] != null)
+                            u = js.Deserialize<DiscordUserInfo>(js.Serialize(root["user"]));
+                        if (root != null && root.ContainsKey("settings") && root["settings"] != null)
+                            settings = js.Deserialize<SyncedSettings>(js.Serialize(root["settings"]));
+                    }
+                    catch
+                    {
+                        if (callback != null) callback(null, null, "Некорректный ответ сервера облака.");
+                        return;
+                    }
+                    if (gen != Thread.VolatileRead(ref sessionGeneration))
+                    {
+                        if (callback != null) callback(null, null, "Сессия Discord завершена.");
+                        return;
+                    }
                     if (callback != null) callback(settings, u, "");
                 }
                 catch (Exception ex)
@@ -587,6 +922,8 @@ namespace KiruyhaDraft
 
         public static void PushSettingsAsync(DiscordSession session, SyncedSettings settings, Action<string, string> callback)
         {
+            int gen = Thread.VolatileRead(ref sessionGeneration);
+            long seq = Interlocked.Increment(ref pushSequence);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string api = GetApiBaseUrl();
@@ -595,45 +932,101 @@ namespace KiruyhaDraft
                     if (callback != null) callback("", "Облачный сервер Cloudflare ещё не подключён.");
                     return;
                 }
-                string err;
-                if (!EnsureValidAccessToken(session, out err))
+                if (settings == null)
                 {
-                    if (callback != null) callback("", err);
+                    if (callback != null) callback("", "Пустые настройки.");
                     return;
                 }
-                try
+                lock (pushLock)
                 {
-                    JavaScriptSerializer js = new JavaScriptSerializer();
-                    string json = js.Serialize(settings);
-                    int code;
-                    string body = HttpRequest(api + "/v1/settings", "PUT", json, "application/json", session.AccessToken, 10000, out code);
-                    if (code == 401)
+                    if (gen != Thread.VolatileRead(ref sessionGeneration))
                     {
-                        if (callback != null) callback("", "Сессия Discord недействительна. Войдите заново.");
+                        if (callback != null) callback("", "Сессия Discord завершена.");
                         return;
                     }
-                    if (code < 200 || code >= 300)
+                    if (seq < Interlocked.Read(ref pushSequence))
                     {
-                        if (callback != null) callback("", "Ошибка сохранения (HTTP " + code + ").");
+                        if (callback != null) callback("", "Устаревшее сохранение пропущено.");
                         return;
                     }
-                    string updatedAt = DateTime.UtcNow.ToString("o");
-                    Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
-                    if (root != null && root.ContainsKey("updatedAt") && root["updatedAt"] != null)
-                        updatedAt = Convert.ToString(root["updatedAt"]);
-                    session.LastSyncUtc = updatedAt;
-                    SaveSession(session);
-                    if (callback != null) callback(updatedAt, "");
-                }
-                catch (Exception ex)
-                {
-                    if (callback != null) callback("", ex.Message);
+                    string err;
+                    if (!EnsureValidAccessToken(session, gen, null, out err))
+                    {
+                        if (callback != null) callback("", err);
+                        return;
+                    }
+                    try
+                    {
+                        JavaScriptSerializer js = new JavaScriptSerializer();
+                        string json = js.Serialize(settings);
+                        string usedToken = GetAccessTokenSnapshot(session);
+                        int code;
+                        string body = HttpRequest(api + "/v1/settings", "PUT", json, "application/json", usedToken, 10000, out code);
+                        if (gen != Thread.VolatileRead(ref sessionGeneration))
+                        {
+                            if (callback != null) callback("", "Сессия Discord завершена.");
+                            return;
+                        }
+                        if (code == 401 && session != null && !string.IsNullOrEmpty(session.RefreshToken))
+                        {
+                            string rErr;
+                            if (EnsureValidAccessToken(session, gen, usedToken, out rErr))
+                            {
+                                usedToken = GetAccessTokenSnapshot(session);
+                                body = HttpRequest(api + "/v1/settings", "PUT", json, "application/json", usedToken, 10000, out code);
+                                if (gen != Thread.VolatileRead(ref sessionGeneration))
+                                {
+                                    if (callback != null) callback("", "Сессия Discord завершена.");
+                                    return;
+                                }
+                            }
+                            else
+                            {
+                                if (callback != null) callback("", rErr);
+                                return;
+                            }
+                        }
+                        if (code == 401)
+                        {
+                            if (callback != null) callback("", "Сессия Discord недействительна. Войдите заново.");
+                            return;
+                        }
+                        if (code < 200 || code >= 300)
+                        {
+                            if (callback != null) callback("", "Ошибка сохранения (HTTP " + code + ").");
+                            return;
+                        }
+                        string updatedAt = DateTime.UtcNow.ToString("o");
+                        try
+                        {
+                            Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
+                            if (root != null && root.ContainsKey("updatedAt") && root["updatedAt"] != null)
+                                updatedAt = Convert.ToString(root["updatedAt"]);
+                        }
+                        catch { }
+                        if (gen != Thread.VolatileRead(ref sessionGeneration))
+                        {
+                            if (callback != null) callback("", "Сессия Discord завершена.");
+                            return;
+                        }
+                        if (seq == Interlocked.Read(ref pushSequence))
+                        {
+                            session.LastSyncUtc = updatedAt;
+                            SaveSessionIfGeneration(session, gen);
+                        }
+                        if (callback != null) callback(updatedAt, "");
+                    }
+                    catch (Exception ex)
+                    {
+                        if (callback != null) callback("", ex.Message);
+                    }
                 }
             });
         }
 
         public static void SendFeedbackAsync(DiscordSession session, string category, string message, string contact, string appVersion, string mode, string screenshotBase64, Action<bool, string> callback)
         {
+            int gen = Thread.VolatileRead(ref sessionGeneration);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string api = GetApiBaseUrl();
@@ -654,13 +1047,20 @@ namespace KiruyhaDraft
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     string json = js.Serialize(payload);
                     string token = null;
-                    if (session != null && !string.IsNullOrEmpty(session.AccessToken))
+                    if (session != null && !string.IsNullOrEmpty(session.AccessToken) && gen == Thread.VolatileRead(ref sessionGeneration))
                     {
                         string tErr;
-                        if (EnsureValidAccessToken(session, out tErr)) token = session.AccessToken;
+                        if (EnsureValidAccessToken(session, gen, null, out tErr) && gen == Thread.VolatileRead(ref sessionGeneration))
+                        {
+                            token = GetAccessTokenSnapshot(session);
+                        }
                     }
                     int code;
                     string body = HttpRequest(api + "/v1/feedback", "POST", json, "application/json", token, 12000, out code);
+                    if (code == 401 && !string.IsNullOrEmpty(token))
+                    {
+                        body = HttpRequest(api + "/v1/feedback", "POST", json, "application/json", null, 12000, out code);
+                    }
                     if (code >= 200 && code < 300)
                     {
                         if (callback != null) callback(true, "");
@@ -694,6 +1094,19 @@ namespace KiruyhaDraft
         private StackPanel body;
         private TextBlock statusTb;
         private ManualResetEvent loginCancel;
+        private int loginAttemptId = 0;
+        private bool isClosed = false;
+
+        private void CancelAndDisposeLogin()
+        {
+            ManualResetEvent ev = loginCancel;
+            loginCancel = null;
+            if (ev != null)
+            {
+                try { ev.Set(); } catch { }
+                try { ev.Dispose(); } catch { }
+            }
+        }
 
         public DiscordAccountDialog(
             Window owner,
@@ -721,7 +1134,15 @@ namespace KiruyhaDraft
 
             Closing += delegate
             {
-                if (loginCancel != null) loginCancel.Set();
+                loginAttemptId++;
+                CancelAndDisposeLogin();
+            };
+
+            Closed += delegate
+            {
+                isClosed = true;
+                loginAttemptId++;
+                CancelAndDisposeLogin();
             };
 
             Border shell = new Border
@@ -839,16 +1260,20 @@ namespace KiruyhaDraft
 
                 loginBtn = MakeBtn("Войти через Discord", discordBrush, Brushes.White, discordBrush, delegate
                 {
-                    if (loginCancel != null) loginCancel.Set();
+                    CancelAndDisposeLogin();
                     loginCancel = new ManualResetEvent(false);
+                    ManualResetEvent myCancel = loginCancel;
+                    int myAttempt = ++loginAttemptId;
                     loginBtn.IsEnabled = false;
                     cancelBtn.Visibility = Visibility.Visible;
                     SetStatus("Открыт браузер. Подтвердите вход в Discord...", Theme.Text2);
 
-                    CloudSyncService.SignInWithDiscordAsync(loginCancel, delegate(DiscordSession s, string err)
+                    CloudSyncService.SignInWithDiscordAsync(myCancel, delegate(DiscordSession s, string err)
                     {
                         Dispatcher.BeginInvoke((Action)delegate
                         {
+                            if (isClosed || myAttempt != loginAttemptId) return;
+                            CancelAndDisposeLogin();
                             loginBtn.IsEnabled = true;
                             cancelBtn.Visibility = Visibility.Collapsed;
                             if (s != null)
@@ -867,7 +1292,7 @@ namespace KiruyhaDraft
 
                 cancelBtn = MakeBtn("Отмена", Theme.Transparent, Theme.Text2, Theme.Border, delegate
                 {
-                    if (loginCancel != null) loginCancel.Set();
+                    try { if (loginCancel != null) loginCancel.Set(); } catch { }
                 });
                 cancelBtn.Margin = new Thickness(8, 0, 0, 0);
                 cancelBtn.Visibility = Visibility.Collapsed;
@@ -951,6 +1376,8 @@ namespace KiruyhaDraft
         private System.Windows.Controls.Button clearImgBtn;
         private string attachedBase64 = "";
         private string attachedFileName = "";
+        private int imgLoadSeq = 0;
+        private bool isClosed = false;
 
         public FeedbackDialog(
             Window owner,
@@ -969,6 +1396,12 @@ namespace KiruyhaDraft
             FontFamily = Theme.Sans;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
+
+            Closed += delegate
+            {
+                isClosed = true;
+                imgLoadSeq++;
+            };
 
             Border shell = new Border
             {
@@ -1133,8 +1566,10 @@ namespace KiruyhaDraft
             clearImgBtn.Template = cTpl;
             clearImgBtn.Click += delegate
             {
+                imgLoadSeq++;
                 attachedBase64 = "";
                 attachedFileName = "";
+                if (pickImgBtn != null) pickImgBtn.IsEnabled = true;
                 UpdateAttachmentUI();
             };
             imgRow.Children.Add(clearImgBtn);
@@ -1143,13 +1578,24 @@ namespace KiruyhaDraft
             // Allow Ctrl+V image paste anywhere inside FeedbackDialog (keeps normal text paste intact)
             PreviewKeyDown += delegate(object s, System.Windows.Input.KeyEventArgs e)
             {
-                if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+                if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && (Keyboard.Modifiers & ModifierKeys.Alt) == 0)
                 {
-                    if (System.Windows.Clipboard.ContainsImage())
+                    try
                     {
-                        e.Handled = true;
-                        PasteScreenshotFromClipboard();
+                        bool textBoxFocused = (messageBox != null && messageBox.IsKeyboardFocusWithin) ||
+                                              (contactBox != null && contactBox.IsKeyboardFocusWithin) ||
+                                              (Keyboard.FocusedElement is System.Windows.Controls.TextBox);
+                        if (textBoxFocused && System.Windows.Clipboard.ContainsText())
+                        {
+                            return;
+                        }
+                        if (System.Windows.Clipboard.ContainsImage())
+                        {
+                            e.Handled = true;
+                            PasteScreenshotFromClipboard();
+                        }
                     }
+                    catch { }
                 }
             };
 
@@ -1173,8 +1619,31 @@ namespace KiruyhaDraft
             {
                 try
                 {
-                    string body = Uri.EscapeDataString((messageBox.Text ?? "").Trim() + "\n\nВерсия: " + appVersion + "\nРежим: " + currentMode);
-                    string url = CloudSyncService.GitHubIssuesNewUrl + "?title=" + Uri.EscapeDataString("[Feedback] ") + "&body=" + body;
+                    string rawMsg = (messageBox.Text ?? "").Trim();
+                    string footerInfo = "\n\nВерсия: " + (appVersion ?? "") + "\nРежим: " + (currentMode ?? "");
+                    int maxMsgLen = Math.Max(0, 400 - footerInfo.Length);
+                    if (rawMsg.Length > maxMsgLen)
+                    {
+                        if (maxMsgLen > 3) rawMsg = rawMsg.Substring(0, maxMsgLen - 3) + "...";
+                        else rawMsg = rawMsg.Substring(0, maxMsgLen);
+                    }
+                    if (rawMsg.Length > 0 && char.IsHighSurrogate(rawMsg[rawMsg.Length - 1]))
+                        rawMsg = rawMsg.Substring(0, rawMsg.Length - 1);
+
+                    string prefix = CloudSyncService.GitHubIssuesNewUrl + "?title=" + Uri.EscapeDataString("[Feedback] ") + "&body=";
+                    string rawBody = rawMsg + footerInfo;
+                    string body = Uri.EscapeDataString(rawBody);
+                    int maxEncodedBody = Math.Max(100, 1950 - prefix.Length);
+                    while (body.Length > maxEncodedBody && rawMsg.Length > 0)
+                    {
+                        int cut = Math.Max(0, rawMsg.Length - Math.Max(10, rawMsg.Length / 4));
+                        rawMsg = rawMsg.Substring(0, cut);
+                        if (rawMsg.Length > 0 && char.IsHighSurrogate(rawMsg[rawMsg.Length - 1]))
+                            rawMsg = rawMsg.Substring(0, rawMsg.Length - 1);
+                        string trimmed = rawMsg.Length > 0 ? (rawMsg + "...") : "";
+                        body = Uri.EscapeDataString(trimmed + footerInfo);
+                    }
+                    string url = prefix + body;
                     Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
                 }
                 catch { }
@@ -1287,6 +1756,8 @@ namespace KiruyhaDraft
                     statusTb.Visibility = Visibility.Visible;
                     return;
                 }
+                imgLoadSeq++;
+                if (pickImgBtn != null) pickImgBtn.IsEnabled = true;
                 attachedBase64 = Convert.ToBase64String(jpgBytes);
                 attachedFileName = "screenshot.jpg (" + Math.Max(1, jpgBytes.Length / 1024) + " КБ)";
                 statusTb.Visibility = Visibility.Collapsed;
@@ -1306,32 +1777,76 @@ namespace KiruyhaDraft
             ofd.Title = "Выберите скриншот";
             ofd.Filter = "Изображения (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|Все файлы (*.*)|*.*";
             if (ofd.ShowDialog(this) != true) return;
-            try
+
+            string filePath = ofd.FileName;
+            string fileName = System.IO.Path.GetFileName(filePath);
+            int mySeq = ++imgLoadSeq;
+            if (pickImgBtn != null)
             {
-                byte[] jpgBytes = CompressImageToJpeg(ofd.FileName, 240000);
-                if (jpgBytes == null || jpgBytes.Length == 0)
+                pickImgBtn.IsEnabled = false;
+                pickImgBtn.Content = "Сжатие...";
+            }
+            statusTb.Text = "Обработка изображения...";
+            statusTb.Foreground = Theme.Text2;
+            statusTb.Visibility = Visibility.Visible;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                byte[] jpgBytes = null;
+                string errMsg = "";
+                try
                 {
-                    statusTb.Text = "Не удалось сжать изображение (попробуйте файл поменьше).";
-                    statusTb.Foreground = Theme.Dire;
-                    statusTb.Visibility = Visibility.Visible;
-                    return;
+                    jpgBytes = CompressImageToJpeg(filePath, 240000);
+                    if (jpgBytes == null || jpgBytes.Length == 0)
+                    {
+                        errMsg = "Не удалось сжать изображение (попробуйте файл поменьше).";
+                    }
                 }
-                attachedBase64 = Convert.ToBase64String(jpgBytes);
-                attachedFileName = System.IO.Path.GetFileName(ofd.FileName) + " (" + Math.Max(1, jpgBytes.Length / 1024) + " КБ)";
-                statusTb.Visibility = Visibility.Collapsed;
-                UpdateAttachmentUI();
-            }
-            catch (Exception ex)
-            {
-                statusTb.Text = "Ошибка чтения файла: " + ex.Message;
-                statusTb.Foreground = Theme.Dire;
-                statusTb.Visibility = Visibility.Visible;
-            }
+                catch (InvalidDataException ex)
+                {
+                    errMsg = ex.Message;
+                }
+                catch (Exception ex)
+                {
+                    errMsg = "Ошибка чтения файла: " + ex.Message;
+                }
+
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    if (isClosed || mySeq != imgLoadSeq) return;
+                    if (pickImgBtn != null) pickImgBtn.IsEnabled = true;
+                    if (!string.IsNullOrEmpty(errMsg))
+                    {
+                        statusTb.Text = errMsg;
+                        statusTb.Foreground = Theme.Dire;
+                        statusTb.Visibility = Visibility.Visible;
+                        UpdateAttachmentUI();
+                        return;
+                    }
+                    attachedBase64 = Convert.ToBase64String(jpgBytes);
+                    attachedFileName = fileName + " (" + Math.Max(1, jpgBytes.Length / 1024) + " КБ)";
+                    statusTb.Visibility = Visibility.Collapsed;
+                    UpdateAttachmentUI();
+                });
+            });
         }
 
         private static byte[] CompressImageToJpeg(string path, int maxBytes)
         {
-            using (System.Drawing.Image src = System.Drawing.Image.FromFile(path))
+            System.Drawing.Image src;
+            try
+            {
+                src = System.Drawing.Image.FromFile(path);
+            }
+            catch (OutOfMemoryException)
+            {
+                throw new InvalidDataException("Выбранный файл не является изображением.");
+            }
+            catch (ArgumentException)
+            {
+                throw new InvalidDataException("Выбранный файл не является изображением.");
+            }
+            using (src)
             {
                 return CompressImageObjToJpeg(src, maxBytes);
             }
@@ -1339,17 +1854,20 @@ namespace KiruyhaDraft
 
         private static byte[] CompressImageObjToJpeg(System.Drawing.Image src, int maxBytes)
         {
+            if (src == null || src.Width <= 0 || src.Height <= 0) return null;
             System.Drawing.Imaging.ImageCodecInfo jpgCodec = null;
             foreach (System.Drawing.Imaging.ImageCodecInfo c in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
             {
                 if (c.MimeType == "image/jpeg") { jpgCodec = c; break; }
             }
-            int[] maxWidths = new int[] { 1600, 1280, 1024, 800 };
+            int[] maxDims = new int[] { 1600, 1280, 1024, 800 };
             long[] qualities = new long[] { 80L, 68L, 55L };
-            for (int wi = 0; wi < maxWidths.Length; wi++)
+            for (int wi = 0; wi < maxDims.Length; wi++)
             {
-                int outW = Math.Min(maxWidths[wi], src.Width);
-                int outH = Math.Max(1, (int)Math.Round(src.Height * (outW / (double)src.Width)));
+                int maxDim = maxDims[wi];
+                double scale = Math.Min(1.0, Math.Min((double)maxDim / src.Width, (double)maxDim / src.Height));
+                int outW = Math.Max(1, (int)Math.Round(src.Width * scale));
+                int outH = Math.Max(1, (int)Math.Round(src.Height * scale));
                 using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
                 {
                     using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
@@ -1364,9 +1882,12 @@ namespace KiruyhaDraft
                         {
                             if (jpgCodec != null)
                             {
-                                System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1);
-                                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, qualities[qi]);
-                                bmp.Save(ms, jpgCodec, ep);
+                                using (System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1))
+                                using (System.Drawing.Imaging.EncoderParameter qp = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, qualities[qi]))
+                                {
+                                    ep.Param[0] = qp;
+                                    bmp.Save(ms, jpgCodec, ep);
+                                }
                             }
                             else
                             {

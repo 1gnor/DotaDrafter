@@ -81,6 +81,48 @@ namespace KiruyhaDraft
             return Path.Combine(appDir, "calibration.json");
         }
 
+        private static double ClampFinite(double val, double min, double max, double fallback)
+        {
+            if (double.IsNaN(val) || double.IsInfinity(val)) return fallback;
+            if (val < min) return min;
+            if (val > max) return max;
+            return val;
+        }
+
+        public void Sanitize()
+        {
+            if (ScreenIndex < 0) ScreenIndex = 0;
+            else if (ScreenIndex > 8) ScreenIndex = 8;
+
+            RadX = ClampFinite(RadX, 0.0, 0.9, 0.1104);
+            RadY = ClampFinite(RadY, 0.0, 0.5, 0.0056);
+            RadW = ClampFinite(RadW, 0.05, 0.6, 0.3146);
+            RadH = ClampFinite(RadH, 0.01, 0.3, 0.0593);
+            if (RadX + RadW > 1.0) RadW = Math.Max(0.05, 1.0 - RadX);
+            if (RadY + RadH > 1.0) RadH = Math.Max(0.01, 1.0 - RadY);
+
+            DireX = ClampFinite(DireX, 0.1, 0.95, 0.5740);
+            DireY = ClampFinite(DireY, 0.0, 0.5, 0.0056);
+            DireW = ClampFinite(DireW, 0.05, 0.6, 0.3146);
+            DireH = ClampFinite(DireH, 0.01, 0.3, 0.0593);
+            if (DireX + DireW > 1.0) DireW = Math.Max(0.05, 1.0 - DireX);
+            if (DireY + DireH > 1.0) DireH = Math.Max(0.01, 1.0 - DireY);
+
+            SlotGap = ClampFinite(SlotGap, 0.0, 0.5, 0.148);
+            MinConf = ClampFinite(MinConf, 0.30, 0.95, 0.58);
+
+            if (HotkeyMods < 0) HotkeyMods = 0;
+            else if (HotkeyMods > 15) HotkeyMods = 15;
+
+            if (HotkeyVk < 0) HotkeyVk = 0;
+            else if (HotkeyVk > 255) HotkeyVk = 255;
+
+            string lbl = HotkeyLabel != null ? HotkeyLabel.Trim() : "";
+            if (lbl.Length == 0) lbl = "Ctrl+L";
+            else if (lbl.Length > 32) lbl = lbl.Substring(0, 32);
+            HotkeyLabel = lbl;
+        }
+
         public static CalibrationConfig Load(string primaryPath, string legacyPath)
         {
             string[] paths = new string[] { primaryPath, legacyPath };
@@ -94,15 +136,13 @@ namespace KiruyhaDraft
                     CalibrationConfig cfg = js.Deserialize<CalibrationConfig>(json);
                     if (cfg != null && cfg.Version >= 2)
                     {
-                        if (cfg.MinConf < 0.42 || cfg.MinConf > 0.85) cfg.MinConf = 0.58;
-                        if (cfg.SlotGap < 0 || cfg.SlotGap > 0.35) cfg.SlotGap = 0.148;
                         if (cfg.HotkeyVk <= 0)
                         {
                             cfg.HotkeyMods = 0x0002;
                             cfg.HotkeyVk = 0x4C;
                             cfg.HotkeyLabel = "Ctrl+L";
                         }
-                        if (string.IsNullOrEmpty(cfg.HotkeyLabel)) cfg.HotkeyLabel = "Ctrl+L";
+                        cfg.Sanitize();
                         return cfg;
                     }
                 }
@@ -161,20 +201,32 @@ namespace KiruyhaDraft
             return s;
         }
 
+        private static bool IsSafeSlug(string slug)
+        {
+            if (string.IsNullOrEmpty(slug)) return false;
+            return slug.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+        }
+
         public void LoadTemplates(List<HeroData> heroes, string diskDir)
         {
             List<TemplateEntry> list = new List<TemplateEntry>();
+            if (heroes == null)
+            {
+                lock (lk) { Templates = list; AltCount = 0; }
+                return;
+            }
             Dictionary<string, HeroData> bySlug = new Dictionary<string, HeroData>(StringComparer.OrdinalIgnoreCase);
             foreach (HeroData h in heroes)
             {
-                if (!string.IsNullOrEmpty(h.slug)) bySlug[h.slug] = h;
+                if (h == null || !IsSafeSlug(h.slug)) continue;
+                bySlug[h.slug] = h;
                 bool loaded = false;
                 if (!string.IsNullOrEmpty(diskDir))
                 {
-                    string file = Path.Combine(diskDir, h.slug + ".png");
-                    if (File.Exists(file))
+                    try
                     {
-                        try
+                        string file = Path.Combine(diskDir, h.slug + ".png");
+                        if (File.Exists(file))
                         {
                             using (Bitmap bmp = new Bitmap(file))
                             {
@@ -182,8 +234,8 @@ namespace KiruyhaDraft
                                 loaded = true;
                             }
                         }
-                        catch { }
                     }
+                    catch { }
                 }
                 if (!loaded)
                 {
@@ -209,28 +261,38 @@ namespace KiruyhaDraft
             HashSet<string> loadedAlts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrEmpty(diskDir))
             {
-                string altDir = Path.Combine(Path.GetDirectoryName(diskDir.TrimEnd('\\', '/')) ?? "", "templates_alt");
-                if (Directory.Exists(altDir))
+                try
                 {
-                    foreach (string file in Directory.GetFiles(altDir, "*.png"))
+                    string trimmedDir = diskDir.TrimEnd('\\', '/');
+                    string parentDir = string.IsNullOrEmpty(trimmedDir) ? null : Path.GetDirectoryName(trimmedDir);
+                    if (!string.IsNullOrEmpty(parentDir))
                     {
-                        string bn = Path.GetFileNameWithoutExtension(file);
-                        string baseSlug = StripAltSuffix(bn);
-                        HeroData h;
-                        if (bySlug.TryGetValue(baseSlug, out h) && loadedAlts.Add(bn))
+                        string altDir = Path.Combine(parentDir, "templates_alt");
+                        if (Directory.Exists(altDir))
                         {
-                            try
+                            string[] files = Directory.GetFiles(altDir, "*.png");
+                            foreach (string file in files)
                             {
-                                using (Bitmap bmp = new Bitmap(file))
+                                string bn = Path.GetFileNameWithoutExtension(file);
+                                string baseSlug = StripAltSuffix(bn);
+                                HeroData h;
+                                if (bySlug.TryGetValue(baseSlug, out h) && loadedAlts.Add(bn))
                                 {
-                                    list.Add(BuildTemplate(h, bmp, true));
-                                    alts++;
+                                    try
+                                    {
+                                        using (Bitmap bmp = new Bitmap(file))
+                                        {
+                                            list.Add(BuildTemplate(h, bmp, true));
+                                            alts++;
+                                        }
+                                    }
+                                    catch { }
                                 }
                             }
-                            catch { }
                         }
                     }
                 }
+                catch { }
             }
             try
             {
@@ -281,57 +343,60 @@ namespace KiruyhaDraft
 
         private static float[] ExtractNormalizedGrayVector(Bitmap src, double cropFraction, bool maskRedX)
         {
-            int sx = (int)(src.Width * cropFraction);
-            int sy = (int)(src.Height * cropFraction);
-            int sw = Math.Max(4, src.Width - sx * 2);
-            int sh = Math.Max(4, src.Height - sy * 2);
-
-            Bitmap scaled = new Bitmap(VecW, VecH, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(scaled))
-            {
-                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                g.DrawImage(src, new Rectangle(0, 0, VecW, VecH), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
-            }
-
             int len = VecW * VecH;
             float[] vec = new float[len];
+            if (src == null || src.Width <= 0 || src.Height <= 0) return vec;
+
+            int sx = (int)(src.Width * cropFraction);
+            int sy = (int)(src.Height * cropFraction);
+            int sw = Math.Max(1, Math.Min(src.Width - sx, Math.Max(4, src.Width - sx * 2)));
+            int sh = Math.Max(1, Math.Min(src.Height - sy, Math.Max(4, src.Height - sy * 2)));
+
             float[] weights = new float[len];
             double wSum = 0;
             double wTotal = 0;
 
-            BitmapData bd = scaled.LockBits(new Rectangle(0, 0, VecW, VecH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-            try
+            using (Bitmap scaled = new Bitmap(VecW, VecH, PixelFormat.Format24bppRgb))
             {
-                byte[] buf = new byte[bd.Stride * VecH];
-                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
-                int idx = 0;
-                for (int y = 0; y < VecH; y++)
+                using (Graphics g = Graphics.FromImage(scaled))
                 {
-                    int row = y * bd.Stride;
-                    for (int x = 0; x < VecW; x++)
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(src, new Rectangle(0, 0, VecW, VecH), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
+                }
+
+                BitmapData bd = scaled.LockBits(new Rectangle(0, 0, VecW, VecH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    byte[] buf = new byte[bd.Stride * VecH];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    int idx = 0;
+                    for (int y = 0; y < VecH; y++)
                     {
-                        float b = buf[row + x * 3 + 0];
-                        float g = buf[row + x * 3 + 1];
-                        float r = buf[row + x * 3 + 2];
+                        int row = y * bd.Stride;
+                        for (int x = 0; x < VecW; x++)
+                        {
+                            float b = buf[row + x * 3 + 0];
+                            float g = buf[row + x * 3 + 1];
+                            float r = buf[row + x * 3 + 2];
 
-                        float wt = 1f;
-                        if (y == 0 || y == VecH - 1 || x == 0 || x == VecW - 1) wt = 0.35f;
-                        // Mask Valve's red BanX (#c00) overlay on locked CM ban icons
-                        if (maskRedX && r > g + 26f && r > b + 26f && r > 60f) wt = 0f;
+                            float wt = 1f;
+                            if (y == 0 || y == VecH - 1 || x == 0 || x == VecW - 1) wt = 0.35f;
+                            // Mask Valve's red BanX (#c00) overlay on locked CM ban icons
+                            if (maskRedX && r > g + 26f && r > b + 26f && r > 60f) wt = 0f;
 
-                        float lum = 0.299f * r + 0.587f * g + 0.114f * b;
-                        vec[idx] = lum;
-                        weights[idx] = wt;
-                        wSum += lum * wt;
-                        wTotal += wt;
-                        idx++;
+                            float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+                            vec[idx] = lum;
+                            weights[idx] = wt;
+                            wSum += lum * wt;
+                            wTotal += wt;
+                            idx++;
+                        }
                     }
                 }
-            }
-            finally
-            {
-                scaled.UnlockBits(bd);
-                scaled.Dispose();
+                finally
+                {
+                    scaled.UnlockBits(bd);
+                }
             }
 
             float mean = wTotal > 1e-4 ? (float)(wSum / wTotal) : 0f;
@@ -357,57 +422,60 @@ namespace KiruyhaDraft
 
         private static float[] ExtractNormalizedVector(Bitmap src, double cropFraction)
         {
-            int sx = (int)(src.Width * cropFraction);
-            int sy = (int)(src.Height * cropFraction);
-            int sw = Math.Max(4, src.Width - sx * 2);
-            int sh = Math.Max(4, src.Height - sy * 2);
-
-            Bitmap scaled = new Bitmap(VecW, VecH, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(scaled))
-            {
-                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                g.DrawImage(src, new Rectangle(0, 0, VecW, VecH), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
-            }
-
             int len = VecW * VecH * 3;
             float[] vec = new float[len];
+            if (src == null || src.Width <= 0 || src.Height <= 0) return vec;
+
+            int sx = (int)(src.Width * cropFraction);
+            int sy = (int)(src.Height * cropFraction);
+            int sw = Math.Max(1, Math.Min(src.Width - sx, Math.Max(4, src.Width - sx * 2)));
+            int sh = Math.Max(1, Math.Min(src.Height - sy, Math.Max(4, src.Height - sy * 2)));
+
             float[] weights = new float[len];
             double wSum = 0;
             double wTotal = 0;
 
-            BitmapData bd = scaled.LockBits(new Rectangle(0, 0, VecW, VecH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-            try
+            using (Bitmap scaled = new Bitmap(VecW, VecH, PixelFormat.Format24bppRgb))
             {
-                byte[] buf = new byte[bd.Stride * VecH];
-                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
-                int idx = 0;
-                for (int y = 0; y < VecH; y++)
+                using (Graphics g = Graphics.FromImage(scaled))
                 {
-                    int row = y * bd.Stride;
-                    for (int x = 0; x < VecW; x++)
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(src, new Rectangle(0, 0, VecW, VecH), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
+                }
+
+                BitmapData bd = scaled.LockBits(new Rectangle(0, 0, VecW, VecH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    byte[] buf = new byte[bd.Stride * VecH];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    int idx = 0;
+                    for (int y = 0; y < VecH; y++)
                     {
-                        float b = buf[row + x * 3 + 0];
-                        float g = buf[row + x * 3 + 1];
-                        float r = buf[row + x * 3 + 2];
+                        int row = y * bd.Stride;
+                        for (int x = 0; x < VecW; x++)
+                        {
+                            float b = buf[row + x * 3 + 0];
+                            float g = buf[row + x * 3 + 1];
+                            float r = buf[row + x * 3 + 2];
 
-                        float wt = 1f;
-                        if (x < 5 && y >= VecH - 5) wt = 0f;          // (i) badge
-                        else if (x >= VecW - 5 && y < 5) wt = 0f;     // Dota+ level badge
-                        else if (y == 0 || y == VecH - 1) wt = 0.4f;
+                            float wt = 1f;
+                            if (x < 5 && y >= VecH - 5) wt = 0f;          // (i) badge
+                            else if (x >= VecW - 5 && y < 5) wt = 0f;     // Dota+ level badge
+                            else if (y == 0 || y == VecH - 1) wt = 0.4f;
 
-                        vec[idx] = r; weights[idx] = wt; idx++;
-                        vec[idx] = g; weights[idx] = wt; idx++;
-                        vec[idx] = b; weights[idx] = wt; idx++;
+                            vec[idx] = r; weights[idx] = wt; idx++;
+                            vec[idx] = g; weights[idx] = wt; idx++;
+                            vec[idx] = b; weights[idx] = wt; idx++;
 
-                        wSum += (r + g + b) * wt;
-                        wTotal += 3.0 * wt;
+                            wSum += (r + g + b) * wt;
+                            wTotal += 3.0 * wt;
+                        }
                     }
                 }
-            }
-            finally
-            {
-                scaled.UnlockBits(bd);
-                scaled.Dispose();
+                finally
+                {
+                    scaled.UnlockBits(bd);
+                }
             }
 
             float mean = wTotal > 1e-4 ? (float)(wSum / wTotal) : 0f;
@@ -433,13 +501,16 @@ namespace KiruyhaDraft
 
         private static double Dot(float[] a, float[] b)
         {
+            if (a == null || b == null) return 0;
+            int len = Math.Min(a.Length, b.Length);
             double s = 0;
-            for (int i = 0; i < a.Length; i++) s += a[i] * b[i];
+            for (int i = 0; i < len; i++) s += a[i] * b[i];
             return s;
         }
 
         private static double ComputeVariance(Bitmap src)
         {
+            if (src == null || src.Width <= 0 || src.Height <= 0) return 0;
             int w = 16, h = 10;
             using (Bitmap small = new Bitmap(w, h, PixelFormat.Format24bppRgb))
             using (Graphics g = Graphics.FromImage(small))
@@ -464,6 +535,7 @@ namespace KiruyhaDraft
 
         private static Bitmap AutoTrimChrome(Bitmap slotBmp)
         {
+            if (slotBmp == null || slotBmp.Width < 1 || slotBmp.Height < 20) return null;
             int top = 0;
             int bottom = slotBmp.Height;
             int maxTopTrim = Math.Min(10, slotBmp.Height / 6);
@@ -503,33 +575,63 @@ namespace KiruyhaDraft
                 else break;
             }
 
-            if (top == 0 && bottom == slotBmp.Height) return new Bitmap(slotBmp);
-            int newH = Math.Max(20, bottom - top);
-            Bitmap trimmed = new Bitmap(slotBmp.Width, newH, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(trimmed))
+            if (top == 0 && bottom == slotBmp.Height)
             {
-                g.DrawImage(slotBmp, new Rectangle(0, 0, slotBmp.Width, newH), new Rectangle(0, top, slotBmp.Width, newH), GraphicsUnit.Pixel);
+                try { return new Bitmap(slotBmp); } catch { return null; }
             }
-            return trimmed;
+            int newH = Math.Min(slotBmp.Height, Math.Max(20, bottom - top));
+            if (top + newH > slotBmp.Height) top = Math.Max(0, slotBmp.Height - newH);
+            Bitmap trimmed = null;
+            try
+            {
+                trimmed = new Bitmap(slotBmp.Width, newH, PixelFormat.Format24bppRgb);
+                using (Graphics g = Graphics.FromImage(trimmed))
+                {
+                    g.DrawImage(slotBmp, new Rectangle(0, 0, slotBmp.Width, newH), new Rectangle(0, top, slotBmp.Width, newH), GraphicsUnit.Pixel);
+                }
+                return trimmed;
+            }
+            catch
+            {
+                if (trimmed != null) { try { trimmed.Dispose(); } catch { } }
+                return null;
+            }
         }
 
         public SlotMatch MatchSlot(Bitmap rawSlotBmp, HashSet<int> alreadyUsed, double minScore)
         {
-            using (Bitmap slotBmp = AutoTrimChrome(rawSlotBmp))
+            if (rawSlotBmp == null) return new SlotMatch();
+            try
             {
-                return MatchSlotCore(slotBmp, alreadyUsed, minScore, 160.0);
+                using (Bitmap slotBmp = AutoTrimChrome(rawSlotBmp))
+                {
+                    if (slotBmp == null) return new SlotMatch();
+                    return MatchSlotCore(slotBmp, alreadyUsed, minScore, 160.0);
+                }
+            }
+            catch
+            {
+                return new SlotMatch();
             }
         }
 
         public SlotMatch MatchSlotExact(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore)
         {
-            return MatchSlotCore(slotBmp, alreadyUsed, minScore, 45.0);
+            if (slotBmp == null) return new SlotMatch();
+            try
+            {
+                return MatchSlotCore(slotBmp, alreadyUsed, minScore, 45.0);
+            }
+            catch
+            {
+                return new SlotMatch();
+            }
         }
 
         private SlotMatch MatchSlotCore(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore, double minVar)
         {
             SlotMatch result = new SlotMatch();
-            if (ComputeVariance(slotBmp) < minVar) return result;
+            if (slotBmp == null || ComputeVariance(slotBmp) < minVar) return result;
 
             float[] qFull = ExtractNormalizedVector(slotBmp, 0.0);
             float[] qCrop = ExtractNormalizedVector(slotBmp, 0.06);
@@ -543,6 +645,7 @@ namespace KiruyhaDraft
 
             foreach (TemplateEntry te in snap)
             {
+                if (te == null || te.Hero == null || te.FullVec == null || te.CropVec == null) continue;
                 if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
                 double s1 = Dot(qFull, te.FullVec);
                 double s2 = Dot(qCrop, te.CropVec);
@@ -582,55 +685,61 @@ namespace KiruyhaDraft
         public SlotMatch MatchBanSlot(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore)
         {
             SlotMatch result = new SlotMatch();
-            // Do NOT call AutoTrimChrome on CM ban icons (Valve wash-color:#888 darkens bottom armor rows!)
-            if (ComputeVariance(slotBmp) < 18.0) return result;
-
-            float[] qFull = ExtractNormalizedGrayVector(slotBmp, 0.0, true);
-            float[] qCrop = ExtractNormalizedGrayVector(slotBmp, 0.06, true);
-
-            List<TemplateEntry> snap;
-            lock (lk) { snap = Templates; }
-
-            double best = -1, secondDistinct = -1;
-            HeroData bestHero = null;
-            Dictionary<int, double> bestPerHero = new Dictionary<int, double>();
-
-            foreach (TemplateEntry te in snap)
+            if (slotBmp == null) return result;
+            try
             {
-                if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
-                if (te.GrayFullVec == null || te.GrayCropVec == null) continue;
-                double s1 = Dot(qFull, te.GrayFullVec);
-                double s2 = Dot(qCrop, te.GrayCropVec);
-                double s3 = Dot(qFull, te.GrayCropVec);
-                double s4 = Dot(qCrop, te.GrayFullVec);
-                double score = Math.Max(Math.Max(s1, s2), Math.Max(s3, s4));
-                double prev;
-                if (!bestPerHero.TryGetValue(te.Hero.id, out prev) || score > prev)
-                    bestPerHero[te.Hero.id] = score;
-                if (score > best)
+                // Do NOT call AutoTrimChrome on CM ban icons (Valve wash-color:#888 darkens bottom armor rows!)
+                if (ComputeVariance(slotBmp) < 18.0) return result;
+
+                float[] qFull = ExtractNormalizedGrayVector(slotBmp, 0.0, true);
+                float[] qCrop = ExtractNormalizedGrayVector(slotBmp, 0.06, true);
+
+                List<TemplateEntry> snap;
+                lock (lk) { snap = Templates; }
+
+                double best = -1, secondDistinct = -1;
+                HeroData bestHero = null;
+                Dictionary<int, double> bestPerHero = new Dictionary<int, double>();
+
+                foreach (TemplateEntry te in snap)
                 {
-                    best = score;
-                    bestHero = te.Hero;
+                    if (te == null || te.Hero == null) continue;
+                    if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
+                    if (te.GrayFullVec == null || te.GrayCropVec == null) continue;
+                    double s1 = Dot(qFull, te.GrayFullVec);
+                    double s2 = Dot(qCrop, te.GrayCropVec);
+                    double s3 = Dot(qFull, te.GrayCropVec);
+                    double s4 = Dot(qCrop, te.GrayFullVec);
+                    double score = Math.Max(Math.Max(s1, s2), Math.Max(s3, s4));
+                    double prev;
+                    if (!bestPerHero.TryGetValue(te.Hero.id, out prev) || score > prev)
+                        bestPerHero[te.Hero.id] = score;
+                    if (score > best)
+                    {
+                        best = score;
+                        bestHero = te.Hero;
+                    }
+                }
+
+                if (bestHero != null)
+                {
+                    foreach (KeyValuePair<int, double> kv in bestPerHero)
+                    {
+                        if (kv.Key != bestHero.id && kv.Value > secondDistinct)
+                            secondDistinct = kv.Value;
+                    }
+                }
+
+                double gap = best - Math.Max(0, secondDistinct);
+                bool accepted = bestHero != null && (best >= minScore && (gap >= 0.035 || best >= 0.72));
+                if (accepted)
+                {
+                    result.HeroId = bestHero.id;
+                    result.Name = bestHero.name;
+                    result.Confidence = Math.Round(best * 100.0, 1);
                 }
             }
-
-            if (bestHero != null)
-            {
-                foreach (KeyValuePair<int, double> kv in bestPerHero)
-                {
-                    if (kv.Key != bestHero.id && kv.Value > secondDistinct)
-                        secondDistinct = kv.Value;
-                }
-            }
-
-            double gap = best - Math.Max(0, secondDistinct);
-            bool accepted = bestHero != null && (best >= minScore && (gap >= 0.035 || best >= 0.72));
-            if (accepted)
-            {
-                result.HeroId = bestHero.id;
-                result.Name = bestHero.name;
-                result.Confidence = Math.Round(best * 100.0, 1);
-            }
+            catch { }
             return result;
         }
     }
@@ -642,12 +751,28 @@ namespace KiruyhaDraft
         private static bool initialized = false;
         private static readonly object ocrLock = new object();
 
+        private const int OcrTimeoutMs = 4000;
+
         private static void EnsureInit()
         {
             if (initialized) return;
             initialized = true;
             try { ruEngine = OcrEngine.TryCreateFromLanguage(new Windows.Globalization.Language("ru")); } catch { ruEngine = null; }
             try { enEngine = OcrEngine.TryCreateFromLanguage(new Windows.Globalization.Language("en-US")); } catch { enEngine = null; }
+            if (enEngine == null)
+            {
+                try
+                {
+                    OcrEngine fb = OcrEngine.TryCreateFromUserProfileLanguages();
+                    if (fb != null)
+                    {
+                        bool sameAsRu = ruEngine != null && ruEngine.RecognizerLanguage != null && fb.RecognizerLanguage != null &&
+                                        string.Equals(fb.RecognizerLanguage.LanguageTag, ruEngine.RecognizerLanguage.LanguageTag, StringComparison.OrdinalIgnoreCase);
+                        if (!sameAsRu) enEngine = fb;
+                    }
+                }
+                catch { }
+            }
         }
 
         public static int ParseRoleText(string raw)
@@ -712,8 +837,12 @@ namespace KiruyhaDraft
             for (int i = 0; i < 10; i++)
             {
                 if (roleStrips[i] == null) continue;
-                if (roleStrips[i].Width > maxW) maxW = roleStrips[i].Width;
-                if (roleStrips[i].Height > maxH) maxH = roleStrips[i].Height;
+                try
+                {
+                    if (roleStrips[i].Width > maxW) maxW = roleStrips[i].Width;
+                    if (roleStrips[i].Height > maxH) maxH = roleStrips[i].Height;
+                }
+                catch { }
             }
             if (maxW == 0) maxW = 108;
             if (maxH == 0) maxH = 66;
@@ -726,81 +855,108 @@ namespace KiruyhaDraft
             int targetW = drawMaxW + padX * 2;
             cellH = drawMaxH + padY * 2;
 
-            Bitmap comp = new Bitmap(targetW, cellH * 10, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(comp))
+            Bitmap comp = null;
+            try
             {
-                g.Clear(Color.White);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-
-                for (int i = 0; i < 10; i++)
+                comp = new Bitmap(targetW, cellH * 10, PixelFormat.Format24bppRgb);
+                using (Graphics g = Graphics.FromImage(comp))
                 {
-                    if (roleStrips[i] == null) continue;
-                    Bitmap src = roleStrips[i];
-                    using (Bitmap proc = new Bitmap(src.Width, src.Height, PixelFormat.Format24bppRgb))
+                    g.Clear(Color.White);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+                    for (int i = 0; i < 10; i++)
                     {
-                        BitmapData sbd = src.LockBits(new Rectangle(0, 0, src.Width, src.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                        BitmapData dbd = proc.LockBits(new Rectangle(0, 0, src.Width, src.Height), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                        Bitmap src = roleStrips[i];
+                        if (src == null) continue;
                         try
                         {
-                            byte[] sb = new byte[sbd.Stride * src.Height];
-                            byte[] db = new byte[dbd.Stride * src.Height];
-                            Marshal.Copy(sbd.Scan0, sb, 0, sb.Length);
-
-                            double minL = 255, maxL = 0;
-                            for (int y = 0; y < src.Height; y++)
+                            int sw = src.Width;
+                            int sh = src.Height;
+                            if (sw <= 0 || sh <= 0) continue;
+                            using (Bitmap proc = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
                             {
-                                int sr = y * sbd.Stride;
-                                for (int x = 0; x < src.Width; x++)
+                                BitmapData sbd = src.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                                BitmapData dbd = proc.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                                try
                                 {
-                                    double lum = 0.299 * sb[sr + x * 3 + 2] + 0.587 * sb[sr + x * 3 + 1] + 0.114 * sb[sr + x * 3 + 0];
-                                    if (lum < minL) minL = lum;
-                                    if (lum > maxL) maxL = lum;
-                                }
-                            }
-                            double range = Math.Max(30.0, maxL - minL);
-                            double lo = minL + range * 0.14;
-                            double hi = minL + range * hiFrac;
-                            double invR = 255.0 / Math.Max(10.0, hi - lo);
+                                    byte[] sb = new byte[sbd.Stride * sh];
+                                    byte[] db = new byte[dbd.Stride * sh];
+                                    Marshal.Copy(sbd.Scan0, sb, 0, sb.Length);
 
-                            for (int y = 0; y < src.Height; y++)
-                            {
-                                int sr = y * sbd.Stride;
-                                int dr = y * dbd.Stride;
-                                for (int x = 0; x < src.Width; x++)
+                                    double minL = 255, maxL = 0;
+                                    for (int y = 0; y < sh; y++)
+                                    {
+                                        int sr = y * sbd.Stride;
+                                        for (int x = 0; x < sw; x++)
+                                        {
+                                            double lum = 0.299 * sb[sr + x * 3 + 2] + 0.587 * sb[sr + x * 3 + 1] + 0.114 * sb[sr + x * 3 + 0];
+                                            if (lum < minL) minL = lum;
+                                            if (lum > maxL) maxL = lum;
+                                        }
+                                    }
+                                    double range = Math.Max(30.0, maxL - minL);
+                                    double lo = minL + range * 0.14;
+                                    double hi = minL + range * hiFrac;
+                                    double invR = 255.0 / Math.Max(10.0, hi - lo);
+
+                                    for (int y = 0; y < sh; y++)
+                                    {
+                                        int sr = y * sbd.Stride;
+                                        int dr = y * dbd.Stride;
+                                        for (int x = 0; x < sw; x++)
+                                        {
+                                            double lum = 0.299 * sb[sr + x * 3 + 2] + 0.587 * sb[sr + x * 3 + 1] + 0.114 * sb[sr + x * 3 + 0];
+                                            double norm = (lum - lo) * invR;
+                                            if (norm < 0) norm = 0;
+                                            else if (norm > 255) norm = 255;
+                                            byte v = threshold ? (byte)(norm > 95 ? 0 : 255) : (byte)(255.0 - norm);
+                                            db[dr + x * 3 + 0] = v;
+                                            db[dr + x * 3 + 1] = v;
+                                            db[dr + x * 3 + 2] = v;
+                                        }
+                                    }
+                                    Marshal.Copy(db, 0, dbd.Scan0, db.Length);
+                                }
+                                finally
                                 {
-                                    double lum = 0.299 * sb[sr + x * 3 + 2] + 0.587 * sb[sr + x * 3 + 1] + 0.114 * sb[sr + x * 3 + 0];
-                                    double norm = (lum - lo) * invR;
-                                    if (norm < 0) norm = 0;
-                                    else if (norm > 255) norm = 255;
-                                    byte v = threshold ? (byte)(norm > 95 ? 0 : 255) : (byte)(255.0 - norm);
-                                    db[dr + x * 3 + 0] = v;
-                                    db[dr + x * 3 + 1] = v;
-                                    db[dr + x * 3 + 2] = v;
+                                    src.UnlockBits(sbd);
+                                    proc.UnlockBits(dbd);
                                 }
-                            }
-                            Marshal.Copy(db, 0, dbd.Scan0, db.Length);
-                        }
-                        finally
-                        {
-                            src.UnlockBits(sbd);
-                            proc.UnlockBits(dbd);
-                        }
 
-                        int dw = (int)Math.Round(src.Width * scale);
-                        int dh = (int)Math.Round(src.Height * scale);
-                        g.DrawImage(proc, new Rectangle(padX, i * cellH + padY, dw, dh), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel);
+                                int dw = (int)Math.Round(sw * scale);
+                                int dh = (int)Math.Round(sh * scale);
+                                g.DrawImage(proc, new Rectangle(padX, i * cellH + padY, dw, dh), 0, 0, sw, sh, GraphicsUnit.Pixel);
+                            }
+                        }
+                        catch { }
                     }
                 }
+                return comp;
             }
-            return comp;
+            catch
+            {
+                if (comp != null) { try { comp.Dispose(); } catch { } }
+                return null;
+            }
         }
 
         private static T AwaitOp<T>(IAsyncOperation<T> op)
         {
-            while (op.Status == AsyncStatus.Started) Thread.Sleep(4);
+            if (op == null) return default(T);
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            while (op.Status == AsyncStatus.Started)
+            {
+                if (sw.ElapsedMilliseconds >= OcrTimeoutMs)
+                {
+                    try { op.Cancel(); } catch { }
+                    return default(T);
+                }
+                Thread.Sleep(4);
+            }
             if (op.Status != AsyncStatus.Completed) return default(T);
-            return op.GetResults();
+            try { return op.GetResults(); }
+            catch { return default(T); }
         }
 
         private static int[] RunEnginePerRow(OcrEngine engine, SoftwareBitmap sb, int cellH)
@@ -858,6 +1014,7 @@ namespace KiruyhaDraft
             {
                 using (Bitmap comp = BuildCompositeRoleImage(roleStrips, threshold, hiFrac, out cellH))
                 {
+                    if (comp == null) return;
                     comp.Save(tmpFile, ImageFormat.Png);
                 }
 
@@ -896,6 +1053,11 @@ namespace KiruyhaDraft
         public static int[] ReadRolesFromStrips(Bitmap[] roleStrips)
         {
             int[] roles = new int[10];
+            if (roleStrips == null || roleStrips.Length < 10) return roles;
+            bool anyNonNull = false;
+            for (int i = 0; i < 10; i++) if (roleStrips[i] != null) { anyNonNull = true; break; }
+            if (!anyNonNull) return roles;
+
             lock (ocrLock)
             {
                 EnsureInit();
@@ -936,43 +1098,50 @@ namespace KiruyhaDraft
             for (int i = 0; i < 10; i++)
             {
                 Bitmap bmp = roleStrips[i];
-                if (bmp == null || bmp.Width < 16 || bmp.Height < 16) continue;
+                if (bmp == null) continue;
+                int bw, bh;
+                try { bw = bmp.Width; bh = bmp.Height; } catch { continue; }
+                if (bw < 16 || bh < 16) continue;
 
                 // Strictly nickname strip below portrait border (skip top 6% border, end at 44% before role line)
-                int y0 = Math.Max(2, (int)(bmp.Height * 0.06));
-                int y1 = Math.Min(bmp.Height, Math.Max(y0 + 10, (int)(bmp.Height * 0.44)));
+                int y0 = Math.Max(2, (int)(bh * 0.06));
+                int y1 = Math.Min(bh, Math.Max(y0 + 10, (int)(bh * 0.44)));
                 int x0 = 2;
-                int x1 = Math.Max(x0 + 6, bmp.Width - 2);
+                int x1 = Math.Max(x0 + 6, bw - 2);
 
                 int textPx = 0, hiPx = 0;
                 double lumSum = 0;
-                BitmapData bd = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
                 try
                 {
-                    byte[] buf = new byte[bd.Stride * bmp.Height];
-                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
-                    for (int y = y0; y < y1; y++)
+                    BitmapData bd = bmp.LockBits(new Rectangle(0, 0, bw, bh), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                    try
                     {
-                        int row = y * bd.Stride;
-                        for (int x = x0; x < x1; x++)
+                        byte[] buf = new byte[bd.Stride * bh];
+                        Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                        for (int y = y0; y < y1; y++)
                         {
-                            int b = buf[row + x * 3 + 0];
-                            int g = buf[row + x * 3 + 1];
-                            int r = buf[row + x * 3 + 2];
-                            int mx = Math.Max(r, Math.Max(g, b));
-                            int mn = Math.Min(r, Math.Min(g, b));
-                            if (mx - mn > 45) continue; // ignore colored UI badges/glow
-                            double lum = 0.299 * r + 0.587 * g + 0.114 * b;
-                            if (lum > 115.0)
+                            int row = y * bd.Stride;
+                            for (int x = x0; x < x1; x++)
                             {
-                                textPx++;
-                                lumSum += lum;
-                                if (lum > 180.0) hiPx++;
+                                int b = buf[row + x * 3 + 0];
+                                int g = buf[row + x * 3 + 1];
+                                int r = buf[row + x * 3 + 2];
+                                int mx = Math.Max(r, Math.Max(g, b));
+                                int mn = Math.Min(r, Math.Min(g, b));
+                                if (mx - mn > 45) continue; // ignore colored UI badges/glow
+                                double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                                if (lum > 115.0)
+                                {
+                                    textPx++;
+                                    lumSum += lum;
+                                    if (lum > 180.0) hiPx++;
+                                }
                             }
                         }
                     }
+                    finally { bmp.UnlockBits(bd); }
                 }
-                finally { bmp.UnlockBits(bd); }
+                catch { continue; }
 
                 if (textPx < 16) continue;
                 double ratio = hiPx / (double)textPx;
@@ -1037,7 +1206,7 @@ namespace KiruyhaDraft
             int ch = cr.Bottom - cr.Top;
             if (cw < 640 || ch < 360) return false;
             POINT origin = new POINT { X = 0, Y = 0 };
-            ClientToScreen(h, ref origin);
+            if (!ClientToScreen(h, ref origin)) return false;
             info = new CaptureBoundsInfo();
             info.Rect = new Rectangle(origin.X, origin.Y, cw, ch);
             info.Source = "dota2";
@@ -1049,13 +1218,36 @@ namespace KiruyhaDraft
         public static CaptureBoundsInfo GetCaptureBounds(CalibrationConfig cfg)
         {
             CaptureBoundsInfo info;
+            CaptureBoundsInfo found = null;
             try
             {
                 System.Diagnostics.Process[] procs = System.Diagnostics.Process.GetProcessesByName("dota2");
-                foreach (System.Diagnostics.Process p in procs)
+                if (procs != null)
                 {
-                    if (TryGetWindowBounds(p.MainWindowHandle, out info)) return info;
+                    foreach (System.Diagnostics.Process p in procs)
+                    {
+                        if (p == null) continue;
+                        try
+                        {
+                            if (found == null)
+                            {
+                                IntPtr hwnd = p.MainWindowHandle;
+                                if (TryGetWindowBounds(hwnd, out info)) found = info;
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            try { p.Dispose(); } catch { }
+                        }
+                    }
                 }
+            }
+            catch { }
+            if (found != null) return found;
+
+            try
+            {
                 // Fallback: SDL window handle (works even when MainWindowHandle is empty or on secondary monitor)
                 IntPtr sdl = FindWindow("SDL_app", "Dota 2");
                 if (TryGetWindowBounds(sdl, out info)) return info;
@@ -1065,7 +1257,15 @@ namespace KiruyhaDraft
             catch { }
 
             info = new CaptureBoundsInfo();
-            Screen[] screens = Screen.AllScreens;
+            Screen[] screens = null;
+            try { screens = Screen.AllScreens; } catch { screens = null; }
+            if (screens == null || screens.Length == 0)
+            {
+                info.Rect = new Rectangle(0, 0, 1920, 1080);
+                info.Source = "screen";
+                info.IsCenteredScale = false;
+                return info;
+            }
             int idx = Math.Max(0, Math.Min(screens.Length - 1, cfg != null ? cfg.ScreenIndex : 0));
             info.Rect = screens[idx].Bounds;
             info.Source = "screen";
@@ -1079,11 +1279,37 @@ namespace KiruyhaDraft
     {
         public static Bitmap CaptureTeamRegion(CalibrationConfig cfg, CaptureBoundsInfo boundsInfo, bool isRadiant, double yOffsetFrac, double hScale)
         {
-            Rectangle bounds = boundsInfo != null ? boundsInfo.Rect : DotaWindowHelper.GetCaptureBounds(cfg).Rect;
+            CalibrationConfig safeCfg = new CalibrationConfig();
+            if (cfg != null)
+            {
+                safeCfg.Version = cfg.Version;
+                safeCfg.ScreenIndex = cfg.ScreenIndex;
+                safeCfg.RadX = cfg.RadX;
+                safeCfg.RadY = cfg.RadY;
+                safeCfg.RadW = cfg.RadW;
+                safeCfg.RadH = cfg.RadH;
+                safeCfg.DireX = cfg.DireX;
+                safeCfg.DireY = cfg.DireY;
+                safeCfg.DireW = cfg.DireW;
+                safeCfg.DireH = cfg.DireH;
+                safeCfg.SlotGap = cfg.SlotGap;
+                safeCfg.MinConf = cfg.MinConf;
+                safeCfg.HotkeyMods = cfg.HotkeyMods;
+                safeCfg.HotkeyVk = cfg.HotkeyVk;
+                safeCfg.HotkeyLabel = cfg.HotkeyLabel;
+            }
+            safeCfg.Sanitize();
+
+            if (double.IsNaN(yOffsetFrac) || double.IsInfinity(yOffsetFrac)) yOffsetFrac = 0.0;
+            if (double.IsNaN(hScale) || double.IsInfinity(hScale) || hScale <= 0.0) hScale = 1.0;
+
+            if (boundsInfo == null) boundsInfo = DotaWindowHelper.GetCaptureBounds(safeCfg);
+            if (boundsInfo == null || boundsInfo.Rect.Width <= 0 || boundsInfo.Rect.Height <= 0) return null;
+            Rectangle bounds = boundsInfo.Rect;
             int x, y, w, h;
 
             // Height-anchored geometry works accurately on 16:9, 16:10, and 21:9 ultrawide Dota 2 windows!
-            if (boundsInfo != null && boundsInfo.IsCenteredScale)
+            if (boundsInfo.IsCenteredScale)
             {
                 double s = bounds.Height / 1080.0;
                 double cx = bounds.X + bounds.Width / 2.0;
@@ -1092,27 +1318,41 @@ namespace KiruyhaDraft
                 double baseY = bounds.Y + 6.0 * s;
                 x = (int)Math.Round(isRadiant ? (cx - 748.0 * s) : (cx + 142.0 * s));
                 y = (int)Math.Round(baseY + baseH * yOffsetFrac);
-                w = Math.Max(50, (int)Math.Round(teamW));
-                h = Math.Max(14, (int)Math.Round(baseH * hScale));
+                w = (int)Math.Round(teamW);
+                h = (int)Math.Round(baseH * hScale);
             }
             else
             {
-                double nx = isRadiant ? cfg.RadX : cfg.DireX;
-                double ny = (isRadiant ? cfg.RadY : cfg.DireY) + (isRadiant ? cfg.RadH : cfg.DireH) * yOffsetFrac;
-                double nw = isRadiant ? cfg.RadW : cfg.DireW;
-                double nh = (isRadiant ? cfg.RadH : cfg.DireH) * hScale;
+                double nx = isRadiant ? safeCfg.RadX : safeCfg.DireX;
+                double ny = (isRadiant ? safeCfg.RadY : safeCfg.DireY) + (isRadiant ? safeCfg.RadH : safeCfg.DireH) * yOffsetFrac;
+                double nw = isRadiant ? safeCfg.RadW : safeCfg.DireW;
+                double nh = (isRadiant ? safeCfg.RadH : safeCfg.DireH) * hScale;
                 x = bounds.X + (int)Math.Round(nx * bounds.Width);
                 y = bounds.Y + (int)Math.Round(ny * bounds.Height);
-                w = Math.Max(50, (int)Math.Round(nw * bounds.Width));
-                h = Math.Max(14, (int)Math.Round(nh * bounds.Height));
+                w = (int)Math.Round(nw * bounds.Width);
+                h = (int)Math.Round(nh * bounds.Height);
             }
 
-            Bitmap bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(bmp))
+            if (w < 50) w = 50;
+            else if (w > 4096) w = 4096;
+            if (h < 14) h = 14;
+            else if (h > 2160) h = 2160;
+
+            Bitmap bmp = null;
+            try
             {
-                g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
+                bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
+                }
+                return bmp;
             }
-            return bmp;
+            catch
+            {
+                if (bmp != null) { try { bmp.Dispose(); } catch { } }
+                return null;
+            }
         }
 
         public static Bitmap CaptureTeamRegion(CalibrationConfig cfg, bool isRadiant, double yOffsetFrac, double hScale)
@@ -1123,23 +1363,67 @@ namespace KiruyhaDraft
         public static Bitmap[] SplitFiveSlots(Bitmap teamStrip, double gapFraction)
         {
             Bitmap[] slots = new Bitmap[5];
-            double totalW = teamStrip.Width;
+            if (teamStrip == null) return slots;
+            int stripW, stripH;
+            try
+            {
+                stripW = teamStrip.Width;
+                stripH = teamStrip.Height;
+            }
+            catch
+            {
+                return slots;
+            }
+            if (stripW <= 0 || stripH <= 0) return slots;
+
+            if (double.IsNaN(gapFraction) || double.IsInfinity(gapFraction)) gapFraction = 0.148;
+            if (gapFraction < 0.0) gapFraction = 0.0;
+            else if (gapFraction > 0.5) gapFraction = 0.5;
+
+            double totalW = stripW;
             double slotW = totalW / (5.0 + 4.0 * gapFraction);
             double gapW = slotW * gapFraction;
 
-            for (int i = 0; i < 5; i++)
+            try
             {
-                int sx = (int)Math.Round(i * (slotW + gapW));
-                int sw = Math.Max(8, (int)Math.Round(slotW));
-                if (sx + sw > teamStrip.Width) sw = teamStrip.Width - sx;
-                Bitmap slot = new Bitmap(sw, teamStrip.Height, PixelFormat.Format24bppRgb);
-                using (Graphics g = Graphics.FromImage(slot))
+                for (int i = 0; i < 5; i++)
                 {
-                    g.DrawImage(teamStrip, new Rectangle(0, 0, sw, teamStrip.Height), new Rectangle(sx, 0, sw, teamStrip.Height), GraphicsUnit.Pixel);
+                    int sx = (int)Math.Round(i * (slotW + gapW));
+                    if (sx < 0) sx = 0;
+                    else if (sx >= stripW) sx = stripW - 1;
+                    int sw = Math.Max(1, Math.Min(stripW - sx, Math.Max(8, (int)Math.Round(slotW))));
+                    int sh = Math.Max(1, stripH);
+
+                    Bitmap slot = null;
+                    try
+                    {
+                        slot = new Bitmap(sw, sh, PixelFormat.Format24bppRgb);
+                        using (Graphics g = Graphics.FromImage(slot))
+                        {
+                            g.DrawImage(teamStrip, new Rectangle(0, 0, sw, sh), new Rectangle(sx, 0, sw, sh), GraphicsUnit.Pixel);
+                        }
+                        slots[i] = slot;
+                    }
+                    catch
+                    {
+                        if (slot != null) { try { slot.Dispose(); } catch { } }
+                        throw;
+                    }
                 }
-                slots[i] = slot;
+                return slots;
             }
-            return slots;
+            catch
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    if (slots[i] != null)
+                    {
+                        try { slots[i].Dispose(); } catch { }
+                        slots[i] = null;
+                    }
+                }
+                return slots;
+            }
         }
     }
 
@@ -1159,6 +1443,7 @@ namespace KiruyhaDraft
     // Anti-flicker stabilizer: prevents losing a hero if a cursor/tooltip covers a slot for 1 frame!
     public class SlotStabilizer
     {
+        private readonly object syncLock = new object();
         private int[] stableHero = new int[10];
         private int[] pendingHero = new int[10];
         private int[] pendingCount = new int[10];
@@ -1170,30 +1455,36 @@ namespace KiruyhaDraft
 
         public void Reset()
         {
-            for (int i = 0; i < 10; i++)
+            lock (syncLock)
             {
-                stableHero[i] = 0;
-                pendingHero[i] = 0;
-                pendingCount[i] = 0;
-                stableRole[i] = 0;
-                slotOcrRole[i] = 0;
+                for (int i = 0; i < 10; i++)
+                {
+                    stableHero[i] = 0;
+                    pendingHero[i] = 0;
+                    pendingCount[i] = 0;
+                    stableRole[i] = 0;
+                    slotOcrRole[i] = 0;
+                }
+                radSideVotes = 0;
+                direSideVotes = 0;
+                lockedSide = "";
             }
-            radSideVotes = 0;
-            direSideVotes = 0;
-            lockedSide = "";
         }
 
         public void UpdateDetectedSide(string side)
         {
-            if (side == "radiant")
+            lock (syncLock)
             {
-                radSideVotes++;
-                if (radSideVotes >= 2 && radSideVotes >= direSideVotes + 1) lockedSide = "radiant";
-            }
-            else if (side == "dire")
-            {
-                direSideVotes++;
-                if (direSideVotes >= 2 && direSideVotes >= radSideVotes + 1) lockedSide = "dire";
+                if (side == "radiant")
+                {
+                    radSideVotes++;
+                    if (radSideVotes >= 2 && radSideVotes >= direSideVotes + 1) lockedSide = "radiant";
+                }
+                else if (side == "dire")
+                {
+                    direSideVotes++;
+                    if (direSideVotes >= 2 && direSideVotes >= radSideVotes + 1) lockedSide = "dire";
+                }
             }
         }
 
@@ -1201,69 +1492,72 @@ namespace KiruyhaDraft
         {
             if (idx < 0 || idx >= 10) return;
 
-            if (heroId > 0)
+            lock (syncLock)
             {
-                if (stableHero[idx] == 0)
+                if (heroId > 0)
                 {
-                    if (confidence >= 66.0)
+                    if (stableHero[idx] == 0)
                     {
-                        stableHero[idx] = heroId;
+                        if (confidence >= 66.0)
+                        {
+                            stableHero[idx] = heroId;
+                            pendingHero[idx] = 0;
+                            pendingCount[idx] = 0;
+                        }
+                        else if (pendingHero[idx] == heroId)
+                        {
+                            pendingCount[idx]++;
+                            if (pendingCount[idx] >= 2)
+                            {
+                                stableHero[idx] = heroId;
+                                pendingHero[idx] = 0;
+                                pendingCount[idx] = 0;
+                            }
+                        }
+                        else
+                        {
+                            pendingHero[idx] = heroId;
+                            pendingCount[idx] = 1;
+                        }
+                    }
+                    else if (stableHero[idx] == heroId)
+                    {
                         pendingHero[idx] = 0;
                         pendingCount[idx] = 0;
                     }
-                    else if (pendingHero[idx] == heroId)
-                    {
-                        pendingCount[idx]++;
-                        if (pendingCount[idx] >= 2)
-                        {
-                            stableHero[idx] = heroId;
-                            pendingHero[idx] = 0;
-                            pendingCount[idx] = 0;
-                        }
-                    }
                     else
                     {
-                        pendingHero[idx] = heroId;
-                        pendingCount[idx] = 1;
-                    }
-                }
-                else if (stableHero[idx] == heroId)
-                {
-                    pendingHero[idx] = 0;
-                    pendingCount[idx] = 0;
-                }
-                else
-                {
-                    // Require 2 consecutive frames to overwrite an already locked hero
-                    if (pendingHero[idx] == heroId)
-                    {
-                        pendingCount[idx]++;
-                        if (pendingCount[idx] >= 2)
+                        // Require 2 consecutive frames to overwrite an already locked hero
+                        if (pendingHero[idx] == heroId)
                         {
-                            stableHero[idx] = heroId;
-                            stableRole[idx] = 0;
-                            pendingHero[idx] = 0;
-                            pendingCount[idx] = 0;
+                            pendingCount[idx]++;
+                            if (pendingCount[idx] >= 2)
+                            {
+                                stableHero[idx] = heroId;
+                                stableRole[idx] = 0;
+                                pendingHero[idx] = 0;
+                                pendingCount[idx] = 0;
+                            }
+                        }
+                        else
+                        {
+                            pendingHero[idx] = heroId;
+                            pendingCount[idx] = 1;
                         }
                     }
-                    else
-                    {
-                        pendingHero[idx] = heroId;
-                        pendingCount[idx] = 1;
-                    }
                 }
-            }
-            // If heroId == 0 on this frame: KEEP stableHero[idx] (anti-flicker!)
+                // If heroId == 0 on this frame: KEEP stableHero[idx] (anti-flicker!)
 
-            // Always remember OCR role for the slot — INCLUDING empty last-pick slots!
-            if (ocrRole >= 1 && ocrRole <= 5)
-            {
-                slotOcrRole[idx] = ocrRole;
-                if (stableHero[idx] > 0) stableRole[idx] = ocrRole;
-            }
-            else if (stableHero[idx] > 0 && stableRole[idx] == 0 && slotOcrRole[idx] >= 1 && slotOcrRole[idx] <= 5)
-            {
-                stableRole[idx] = slotOcrRole[idx];
+                // Always remember OCR role for the slot — INCLUDING empty last-pick slots!
+                if (ocrRole >= 1 && ocrRole <= 5)
+                {
+                    slotOcrRole[idx] = ocrRole;
+                    if (stableHero[idx] > 0) stableRole[idx] = ocrRole;
+                }
+                else if (stableHero[idx] > 0 && stableRole[idx] == 0 && slotOcrRole[idx] >= 1 && slotOcrRole[idx] <= 5)
+                {
+                    stableRole[idx] = slotOcrRole[idx];
+                }
             }
         }
 
@@ -1271,34 +1565,37 @@ namespace KiruyhaDraft
         {
             ScanResult res = new ScanResult();
             res.BoundsLabel = boundsLabel;
-            res.DetectedSide = lockedSide;
-            HashSet<int> used = new HashSet<int>();
-            for (int i = 0; i < 5; i++)
+            lock (syncLock)
             {
-                int hid = stableHero[i];
-                if (hid > 0 && used.Add(hid))
+                res.DetectedSide = lockedSide;
+                HashSet<int> used = new HashSet<int>();
+                for (int i = 0; i < 5; i++)
                 {
-                    res.RadiantIds.Add(hid);
-                    int r = stableRole[i] > 0 ? stableRole[i] : slotOcrRole[i];
-                    if (r >= 1 && r <= 5) res.RadRoles[hid] = r;
+                    int hid = stableHero[i];
+                    if (hid > 0 && used.Add(hid))
+                    {
+                        res.RadiantIds.Add(hid);
+                        int r = stableRole[i] > 0 ? stableRole[i] : slotOcrRole[i];
+                        if (r >= 1 && r <= 5) res.RadRoles[hid] = r;
+                    }
+                    else if (hid == 0 && res.RadEmptyRole == 0 && slotOcrRole[i] >= 1 && slotOcrRole[i] <= 5)
+                    {
+                        res.RadEmptyRole = slotOcrRole[i];
+                    }
                 }
-                else if (hid == 0 && res.RadEmptyRole == 0 && slotOcrRole[i] >= 1 && slotOcrRole[i] <= 5)
+                for (int i = 5; i < 10; i++)
                 {
-                    res.RadEmptyRole = slotOcrRole[i];
-                }
-            }
-            for (int i = 5; i < 10; i++)
-            {
-                int hid = stableHero[i];
-                if (hid > 0 && used.Add(hid))
-                {
-                    res.DireIds.Add(hid);
-                    int r = stableRole[i] > 0 ? stableRole[i] : slotOcrRole[i];
-                    if (r >= 1 && r <= 5) res.DireRoles[hid] = r;
-                }
-                else if (hid == 0 && res.DireEmptyRole == 0 && slotOcrRole[i] >= 1 && slotOcrRole[i] <= 5)
-                {
-                    res.DireEmptyRole = slotOcrRole[i];
+                    int hid = stableHero[i];
+                    if (hid > 0 && used.Add(hid))
+                    {
+                        res.DireIds.Add(hid);
+                        int r = stableRole[i] > 0 ? stableRole[i] : slotOcrRole[i];
+                        if (r >= 1 && r <= 5) res.DireRoles[hid] = r;
+                    }
+                    else if (hid == 0 && res.DireEmptyRole == 0 && slotOcrRole[i] >= 1 && slotOcrRole[i] <= 5)
+                    {
+                        res.DireEmptyRole = slotOcrRole[i];
+                    }
                 }
             }
             res.Signature = string.Join(",", res.RadiantIds.ConvertAll(x => x.ToString()).ToArray()) + "|" +
@@ -1356,6 +1653,7 @@ namespace KiruyhaDraft
 
         public static Rectangle GetPanelScreenRect(CaptureBoundsInfo bi)
         {
+            if (bi == null || bi.Rect.Width <= 0 || bi.Rect.Height <= 0) return Rectangle.Empty;
             double s = Math.Max(0.2, bi.Rect.Height / 1080.0);
             double vw = bi.Rect.Width / s;
             double aspect = (double)bi.Rect.Width / Math.Max(1.0, bi.Rect.Height);
@@ -1368,8 +1666,8 @@ namespace KiruyhaDraft
 
             int x = bi.Rect.X + (int)Math.Round((panelLeft - RefPadX) * s);
             int y = bi.Rect.Y + (int)Math.Round((panelTop - RefPadY) * s);
-            int w = Math.Max(64, (int)Math.Round(RefW * s));
-            int h = Math.Max(100, (int)Math.Round(RefH * s));
+            int w = Math.Max(64, Math.Min(4096, (int)Math.Round(RefW * s)));
+            int h = Math.Max(100, Math.Min(2160, (int)Math.Round(RefH * s)));
 
             int maxX = bi.Rect.X + bi.Rect.Width;
             int maxY = bi.Rect.Y + bi.Rect.Height;
@@ -1377,29 +1675,50 @@ namespace KiruyhaDraft
             if (y < bi.Rect.Y) y = bi.Rect.Y;
             if (x + w > maxX) w = maxX - x;
             if (y + h > maxY) h = maxY - y;
-            return new Rectangle(x, y, Math.Max(32, w), Math.Max(32, h));
+            return new Rectangle(x, y, Math.Max(32, Math.Min(4096, w)), Math.Max(32, Math.Min(2160, h)));
         }
 
         public static Bitmap CapturePanel(CaptureBoundsInfo bi)
         {
+            if (bi == null) return null;
             Rectangle r = GetPanelScreenRect(bi);
-            Bitmap bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(bmp))
+            if (r.IsEmpty || r.Width <= 0 || r.Height <= 0 || r.Width > 4096 || r.Height > 2160) return null;
+            Bitmap bmp = null;
+            try
             {
-                g.CopyFromScreen(r.X, r.Y, 0, 0, new System.Drawing.Size(r.Width, r.Height), CopyPixelOperation.SourceCopy);
+                bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.CopyFromScreen(r.X, r.Y, 0, 0, new System.Drawing.Size(r.Width, r.Height), CopyPixelOperation.SourceCopy);
+                }
+                return bmp;
             }
-            return bmp;
+            catch
+            {
+                if (bmp != null) { try { bmp.Dispose(); } catch { } }
+                return null;
+            }
         }
 
         private static Bitmap NormalizePanel(Bitmap rawPanel)
         {
-            Bitmap norm = new Bitmap(RefW, RefH, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(norm))
+            if (rawPanel == null) return null;
+            Bitmap norm = null;
+            try
             {
-                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                g.DrawImage(rawPanel, 0, 0, RefW, RefH);
+                norm = new Bitmap(RefW, RefH, PixelFormat.Format24bppRgb);
+                using (Graphics g = Graphics.FromImage(norm))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(rawPanel, 0, 0, RefW, RefH);
+                }
+                return norm;
             }
-            return norm;
+            catch
+            {
+                if (norm != null) { try { norm.Dispose(); } catch { } }
+                return null;
+            }
         }
 
         private static int FindColumnCenterX(byte[] buf, int stride, int w, int h)
@@ -1610,6 +1929,7 @@ namespace KiruyhaDraft
         {
             meanChroma = 0;
             grayFrac = 0;
+            if (crop == null || crop.Width < 5 || crop.Height < 5) return;
             int nonRed = 0;
             int grayCount = 0;
             BitmapData bd = crop.LockBits(new Rectangle(0, 0, crop.Width, crop.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
@@ -1653,12 +1973,28 @@ namespace KiruyhaDraft
 
         private static Bitmap CropRect(Bitmap src, Rectangle rect)
         {
-            Bitmap dst = new Bitmap(rect.Width, rect.Height, PixelFormat.Format24bppRgb);
-            using (Graphics g = Graphics.FromImage(dst))
+            if (src == null || rect.Width <= 0 || rect.Height <= 0) return null;
+            Bitmap dst = null;
+            try
             {
-                g.DrawImage(src, new Rectangle(0, 0, rect.Width, rect.Height), rect, GraphicsUnit.Pixel);
+                int x = Math.Max(0, rect.X);
+                int y = Math.Max(0, rect.Y);
+                int w = Math.Min(src.Width - x, rect.Width);
+                int h = Math.Min(src.Height - y, rect.Height);
+                if (w <= 0 || h <= 0) return null;
+                Rectangle safeRect = new Rectangle(x, y, w, h);
+                dst = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+                using (Graphics g = Graphics.FromImage(dst))
+                {
+                    g.DrawImage(src, new Rectangle(0, 0, w, h), safeRect, GraphicsUnit.Pixel);
+                }
+                return dst;
             }
-            return dst;
+            catch
+            {
+                if (dst != null) { try { dst.Dispose(); } catch { } }
+                return null;
+            }
         }
 
         public static CmPanelRawResult ScanPanel(Bitmap rawPanel, HeroMatcher matcher, HashSet<int> excludeIds, double pickMinConf, double banMinConf)
@@ -1666,76 +2002,82 @@ namespace KiruyhaDraft
             CmPanelRawResult res = new CmPanelRawResult();
             if (rawPanel == null || matcher == null || matcher.Count == 0) return res;
 
-            using (Bitmap norm = NormalizePanel(rawPanel))
+            try
             {
-                BitmapData bd = norm.LockBits(new Rectangle(0, 0, norm.Width, norm.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                byte[] buf = new byte[bd.Stride * norm.Height];
-                int stride = bd.Stride;
-                try
+                using (Bitmap norm = NormalizePanel(rawPanel))
                 {
-                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
-                }
-                finally
-                {
-                    norm.UnlockBits(bd);
-                }
-
-                int cx = FindColumnCenterX(buf, stride, norm.Width, norm.Height);
-                HashSet<int> used = excludeIds != null ? new HashSet<int>(excludeIds) : new HashSet<int>();
-
-                for (int sideIdx = 0; sideIdx < 2; sideIdx++)
-                {
-                    bool isRad = (sideIdx == 0);
-                    int bandX0 = isRad ? (cx - 128) : (cx + 38);
-                    int bandX1 = isRad ? (cx - 38) : (cx + 128);
-
-                    List<int[]> bands = FindVerticalSlotBands(buf, stride, norm.Width, norm.Height, bandX0, bandX1);
-                    foreach (int[] b in bands)
+                    if (norm == null) return res;
+                    BitmapData bd = norm.LockBits(new Rectangle(0, 0, norm.Width, norm.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                    byte[] buf = new byte[bd.Stride * norm.Height];
+                    int stride = bd.Stride;
+                    try
                     {
-                        Rectangle box = RefineHorizontalBox(buf, stride, norm.Width, b[0], b[1], bandX0, bandX1, isRad);
-                        if (box.IsEmpty || box.Width < 34 || box.Height < 21) continue;
+                        Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    }
+                    finally
+                    {
+                        norm.UnlockBits(bd);
+                    }
 
-                        using (Bitmap rawCrop = CropRect(norm, box))
+                    int cx = FindColumnCenterX(buf, stride, norm.Width, norm.Height);
+                    HashSet<int> used = excludeIds != null ? new HashSet<int>(excludeIds) : new HashSet<int>();
+
+                    for (int sideIdx = 0; sideIdx < 2; sideIdx++)
+                    {
+                        bool isRad = (sideIdx == 0);
+                        int bandX0 = isRad ? (cx - 128) : (cx + 38);
+                        int bandX1 = isRad ? (cx - 38) : (cx + 128);
+
+                        List<int[]> bands = FindVerticalSlotBands(buf, stride, norm.Width, norm.Height, bandX0, bandX1);
+                        foreach (int[] b in bands)
                         {
-                            double meanChroma;
-                            double grayFrac;
-                            MeasureBanSignals(rawCrop, out meanChroma, out grayFrac);
+                            Rectangle box = RefineHorizontalBox(buf, stride, norm.Width, b[0], b[1], bandX0, bandX1, isRad);
+                            if (box.IsEmpty || box.Width < 34 || box.Height < 21) continue;
 
-                            // Locked CM bans are pure grayscale (saturation:0.0, wash #888) so grayFrac >= 0.78
-                            // (Never send a 71x40 Pick like Axe into Bans just because its armor is low-chroma!)
-                            bool looksLikeBan = (grayFrac >= 0.78) || (box.Height <= 34 && meanChroma <= 12.0);
-                            int targetW = looksLikeBan ? 57 : 71;
-                            int targetH = looksLikeBan ? 32 : 40;
-                            int padX = Math.Max(0, (targetW - box.Width) / 2);
-                            int padY = Math.Max(0, (targetH - box.Height) / 2);
-                            Rectangle fullBox = new Rectangle(
-                                Math.Max(0, box.X - padX),
-                                Math.Max(0, box.Y - padY),
-                                Math.Min(norm.Width - Math.Max(0, box.X - padX), Math.Max(box.Width, targetW)),
-                                Math.Min(norm.Height - Math.Max(0, box.Y - padY), Math.Max(box.Height, targetH)));
-
-                            using (Bitmap crop = CropRect(norm, fullBox))
+                            using (Bitmap rawCrop = CropRect(norm, box))
                             {
-                                if (looksLikeBan)
+                                if (rawCrop == null) continue;
+                                double meanChroma;
+                                double grayFrac;
+                                MeasureBanSignals(rawCrop, out meanChroma, out grayFrac);
+
+                                // Locked CM bans are pure grayscale (saturation:0.0, wash #888) so grayFrac >= 0.78
+                                // (Never send a 71x40 Pick like Axe into Bans just because its armor is low-chroma!)
+                                bool looksLikeBan = (grayFrac >= 0.78) || (box.Height <= 34 && meanChroma <= 12.0);
+                                int targetW = looksLikeBan ? 57 : 71;
+                                int targetH = looksLikeBan ? 32 : 40;
+                                int padX = Math.Max(0, (targetW - box.Width) / 2);
+                                int padY = Math.Max(0, (targetH - box.Height) / 2);
+                                Rectangle fullBox = new Rectangle(
+                                    Math.Max(0, box.X - padX),
+                                    Math.Max(0, box.Y - padY),
+                                    Math.Min(norm.Width - Math.Max(0, box.X - padX), Math.Max(box.Width, targetW)),
+                                    Math.Min(norm.Height - Math.Max(0, box.Y - padY), Math.Max(box.Height, targetH)));
+
+                                using (Bitmap crop = CropRect(norm, fullBox))
                                 {
-                                    if ((isRad ? res.RadBans.Count : res.DireBans.Count) >= 7) continue;
-                                    SlotMatch bm = matcher.MatchBanSlot(crop, used, banMinConf);
-                                    if (bm.HeroId > 0)
+                                    if (crop == null) continue;
+                                    if (looksLikeBan)
                                     {
-                                        used.Add(bm.HeroId);
-                                        if (isRad) res.RadBans.Add(bm);
-                                        else res.DireBans.Add(bm);
+                                        if ((isRad ? res.RadBans.Count : res.DireBans.Count) >= 7) continue;
+                                        SlotMatch bm = matcher.MatchBanSlot(crop, used, banMinConf);
+                                        if (bm.HeroId > 0)
+                                        {
+                                            used.Add(bm.HeroId);
+                                            if (isRad) res.RadBans.Add(bm);
+                                            else res.DireBans.Add(bm);
+                                        }
                                     }
-                                }
-                                else
-                                {
-                                    if ((isRad ? res.RadPicks.Count : res.DirePicks.Count) >= 5) continue;
-                                    SlotMatch pm = matcher.MatchSlotExact(crop, used, pickMinConf);
-                                    if (pm.HeroId > 0)
+                                    else
                                     {
-                                        used.Add(pm.HeroId);
-                                        if (isRad) res.RadPicks.Add(pm);
-                                        else res.DirePicks.Add(pm);
+                                        if ((isRad ? res.RadPicks.Count : res.DirePicks.Count) >= 5) continue;
+                                        SlotMatch pm = matcher.MatchSlotExact(crop, used, pickMinConf);
+                                        if (pm.HeroId > 0)
+                                        {
+                                            used.Add(pm.HeroId);
+                                            if (isRad) res.RadPicks.Add(pm);
+                                            else res.DirePicks.Add(pm);
+                                        }
                                     }
                                 }
                             }
@@ -1743,6 +2085,7 @@ namespace KiruyhaDraft
                     }
                 }
             }
+            catch { }
             return res;
         }
     }
@@ -1755,6 +2098,7 @@ namespace KiruyhaDraft
             public Dictionary<int, int> PendingVotes = new Dictionary<int, int>();
         }
 
+        private readonly object syncLock = new object();
         private Bucket radPicks = new Bucket();
         private Bucket direPicks = new Bucket();
         private Bucket radBans = new Bucket();
@@ -1765,26 +2109,32 @@ namespace KiruyhaDraft
 
         public void Reset()
         {
-            radPicks = new Bucket();
-            direPicks = new Bucket();
-            radBans = new Bucket();
-            direBans = new Bucket();
-            radSideVotes = 0;
-            direSideVotes = 0;
-            lockedSide = "";
+            lock (syncLock)
+            {
+                radPicks = new Bucket();
+                direPicks = new Bucket();
+                radBans = new Bucket();
+                direBans = new Bucket();
+                radSideVotes = 0;
+                direSideVotes = 0;
+                lockedSide = "";
+            }
         }
 
         public void UpdateDetectedSide(string side)
         {
-            if (side == "radiant")
+            lock (syncLock)
             {
-                radSideVotes++;
-                if (radSideVotes >= 2 && radSideVotes >= direSideVotes + 1) lockedSide = "radiant";
-            }
-            else if (side == "dire")
-            {
-                direSideVotes++;
-                if (direSideVotes >= 2 && direSideVotes >= radSideVotes + 1) lockedSide = "dire";
+                if (side == "radiant")
+                {
+                    radSideVotes++;
+                    if (radSideVotes >= 2 && radSideVotes >= direSideVotes + 1) lockedSide = "radiant";
+                }
+                else if (side == "dire")
+                {
+                    direSideVotes++;
+                    if (direSideVotes >= 2 && direSideVotes >= radSideVotes + 1) lockedSide = "dire";
+                }
             }
         }
 
@@ -1796,47 +2146,71 @@ namespace KiruyhaDraft
 
         public void UpdateHero(string bucketName, int heroId, double confidence, int maxCount, double instantConf)
         {
-            if (heroId <= 0 || IsAlreadyLocked(heroId)) return;
-            Bucket b = bucketName == "rp" ? radPicks : (bucketName == "dp" ? direPicks : (bucketName == "rb" ? radBans : direBans));
-            if (b.Locked.Count >= maxCount) return;
+            if (heroId <= 0 || maxCount <= 0) return;
+            lock (syncLock)
+            {
+                if (IsAlreadyLocked(heroId)) return;
+                Bucket b = null;
+                if (bucketName == "rp") b = radPicks;
+                else if (bucketName == "dp") b = direPicks;
+                else if (bucketName == "rb") b = radBans;
+                else if (bucketName == "db") b = direBans;
+                else return;
 
-            if (confidence >= instantConf)
-            {
-                b.Locked.Add(heroId);
-                b.PendingVotes.Remove(heroId);
-                return;
-            }
-            int v;
-            b.PendingVotes.TryGetValue(heroId, out v);
-            v++;
-            if (v >= 2)
-            {
-                b.Locked.Add(heroId);
-                b.PendingVotes.Remove(heroId);
-            }
-            else
-            {
-                b.PendingVotes[heroId] = v;
+                if (b.Locked.Count >= maxCount) return;
+
+                if (confidence >= instantConf)
+                {
+                    b.Locked.Add(heroId);
+                    b.PendingVotes.Remove(heroId);
+                    return;
+                }
+                int v;
+                b.PendingVotes.TryGetValue(heroId, out v);
+                v++;
+                if (v >= 2)
+                {
+                    b.Locked.Add(heroId);
+                    b.PendingVotes.Remove(heroId);
+                }
+                else
+                {
+                    b.PendingVotes[heroId] = v;
+                }
             }
         }
 
         public CmScanResult BuildStableResult(string boundsLabel, Dictionary<int, int> radRoles, Dictionary<int, int> direRoles)
         {
             CmScanResult r = new CmScanResult();
-            r.RadPicks = new List<int>(radPicks.Locked);
-            r.DirePicks = new List<int>(direPicks.Locked);
-            r.RadBans = new List<int>(radBans.Locked);
-            r.DireBans = new List<int>(direBans.Locked);
+            lock (syncLock)
+            {
+                r.RadPicks = new List<int>(radPicks.Locked);
+                r.DirePicks = new List<int>(direPicks.Locked);
+                r.RadBans = new List<int>(radBans.Locked);
+                r.DireBans = new List<int>(direBans.Locked);
+                r.DetectedSide = lockedSide;
+            }
             r.RadRoles = radRoles != null ? new Dictionary<int, int>(radRoles) : new Dictionary<int, int>();
             r.DireRoles = direRoles != null ? new Dictionary<int, int>(direRoles) : new Dictionary<int, int>();
-            r.DetectedSide = lockedSide;
             r.BoundsLabel = boundsLabel;
             r.Signature = string.Join(",", r.RadPicks.ConvertAll(x => x.ToString()).ToArray()) + "|" +
                           string.Join(",", r.DirePicks.ConvertAll(x => x.ToString()).ToArray()) + "|" +
                           string.Join(",", r.RadBans.ConvertAll(x => x.ToString()).ToArray()) + "|" +
                           string.Join(",", r.DireBans.ConvertAll(x => x.ToString()).ToArray()) + "|" +
+                          string.Join(",", ToRoleSig(r.RadRoles).ToArray()) + "|" +
+                          string.Join(",", ToRoleSig(r.DireRoles).ToArray()) + "|" +
                           r.DetectedSide;
             return r;
+        }
+
+        private static List<string> ToRoleSig(Dictionary<int, int> roles)
+        {
+            List<int> keys = new List<int>(roles.Keys);
+            keys.Sort();
+            List<string> parts = new List<string>();
+            foreach (int k in keys) parts.Add(k + ":" + roles[k]);
+            return parts;
         }
     }
 
@@ -1912,20 +2286,27 @@ namespace KiruyhaDraft
             while (!disposed)
             {
                 bool fire = false;
-                lock (lk)
+                try
                 {
-                    if (!paused)
+                    lock (lk)
                     {
-                        bool down = IsComboDownNoLock();
-                        if (down && !wasDown) fire = true;
-                        wasDown = down;
+                        if (!paused && !disposed)
+                        {
+                            bool down = IsComboDownNoLock();
+                            if (down && !wasDown) fire = true;
+                            wasDown = down;
+                        }
+                    }
+                    if (fire && !disposed)
+                    {
+                        Action cb = HotkeyPressed;
+                        if (cb != null && !disposed)
+                        {
+                            try { cb(); } catch { }
+                        }
                     }
                 }
-                if (fire)
-                {
-                    Action cb = HotkeyPressed;
-                    if (cb != null) cb();
-                }
+                catch { }
                 Thread.Sleep(20);
             }
         }
@@ -1933,6 +2314,12 @@ namespace KiruyhaDraft
         public void Dispose()
         {
             disposed = true;
+            HotkeyPressed = null;
+            Thread t = pollThread;
+            if (t != null && t != Thread.CurrentThread && t.IsAlive)
+            {
+                try { t.Join(200); } catch { }
+            }
         }
     }
 }

@@ -93,17 +93,23 @@ async function readJsonWithLimit(request, maxBytes) {
 }
 
 function clampNum(v, min, max, fallback) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean" || typeof v === "object") {
+    return fallback;
+  }
+  if (typeof v === "string" && v.trim() === "") return fallback;
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
 }
 
 function sanitizeSettings(raw) {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 
   const poolSet = new Set();
   if (Array.isArray(raw.myPool)) {
     for (const x of raw.myPool) {
+      if (typeof x === "boolean" || x === null || x === undefined || x === "" || typeof x === "object") continue;
+      if (typeof x === "string" && x.trim() === "") continue;
       const id = Number(x);
       if (Number.isInteger(id) && id > 0 && id < 500) {
         poolSet.add(id);
@@ -112,26 +118,47 @@ function sanitizeSettings(raw) {
     }
   }
 
-  const calRaw = raw.calibration && typeof raw.calibration === "object" ? raw.calibration : null;
-  const calibration = calRaw ? {
-    ScreenIndex: Math.floor(clampNum(calRaw.ScreenIndex, 0, 8, 0)),
-    RadX: clampNum(calRaw.RadX, 0, 0.9, 0.1104),
-    RadY: clampNum(calRaw.RadY, 0, 0.5, 0.0056),
-    RadW: clampNum(calRaw.RadW, 0.05, 0.6, 0.3146),
-    RadH: clampNum(calRaw.RadH, 0.01, 0.3, 0.0593),
-    DireX: clampNum(calRaw.DireX, 0.1, 0.95, 0.5740),
-    DireY: clampNum(calRaw.DireY, 0, 0.5, 0.0056),
-    DireW: clampNum(calRaw.DireW, 0.05, 0.6, 0.3146),
-    DireH: clampNum(calRaw.DireH, 0.01, 0.3, 0.0593),
-    SlotGap: clampNum(calRaw.SlotGap, 0.0, 0.5, 0.148),
-    MinConf: clampNum(calRaw.MinConf, 0.3, 0.95, 0.58)
-  } : null;
+  const calRaw = raw.calibration && typeof raw.calibration === "object" && !Array.isArray(raw.calibration)
+    ? raw.calibration
+    : null;
+  let calibration = null;
+  if (calRaw) {
+    const radX = clampNum(calRaw.RadX, 0, 0.9, 0.1104);
+    const radY = clampNum(calRaw.RadY, 0, 0.5, 0.0056);
+    let radW = clampNum(calRaw.RadW, 0.05, 0.6, 0.3146);
+    let radH = clampNum(calRaw.RadH, 0.01, 0.3, 0.0593);
+    if (radX + radW > 1.0) radW = Math.max(0.05, Math.min(radW, Number((1.0 - radX).toFixed(6))));
+    if (radY + radH > 1.0) radH = Math.max(0.01, Math.min(radH, Number((1.0 - radY).toFixed(6))));
+
+    const direX = clampNum(calRaw.DireX, 0.1, 0.95, 0.5740);
+    const direY = clampNum(calRaw.DireY, 0, 0.5, 0.0056);
+    let direW = clampNum(calRaw.DireW, 0.05, 0.6, 0.3146);
+    let direH = clampNum(calRaw.DireH, 0.01, 0.3, 0.0593);
+    if (direX + direW > 1.0) direW = Math.max(0.05, Math.min(direW, Number((1.0 - direX).toFixed(6))));
+    if (direY + direH > 1.0) direH = Math.max(0.01, Math.min(direH, Number((1.0 - direY).toFixed(6))));
+
+    calibration = {
+      ScreenIndex: Math.floor(clampNum(calRaw.ScreenIndex, 0, 8, 0)),
+      RadX: radX,
+      RadY: radY,
+      RadW: radW,
+      RadH: radH,
+      DireX: direX,
+      DireY: direY,
+      DireW: direW,
+      DireH: direH,
+      SlotGap: clampNum(calRaw.SlotGap, 0.0, 0.5, 0.148),
+      MinConf: clampNum(calRaw.MinConf, 0.3, 0.95, 0.58)
+    };
+  }
 
   const hkLabel = typeof raw.hotkeyLabel === "string" && raw.hotkeyLabel.trim().length > 0
     ? raw.hotkeyLabel.trim().slice(0, 32)
     : "Ctrl+L";
 
-  const overlayRaw = raw.overlay && typeof raw.overlay === "object" ? raw.overlay : null;
+  const overlayRaw = raw.overlay && typeof raw.overlay === "object" && !Array.isArray(raw.overlay)
+    ? raw.overlay
+    : null;
   const overlay = overlayRaw ? {
     left: clampNum(overlayRaw.left, -4000, 8000, -1),
     top: clampNum(overlayRaw.top, -4000, 8000, -1),
@@ -174,10 +201,11 @@ async function forwardFeedbackEmail(apiKey, toEmail, entry, screenshotBase64) {
       recognition: "Распознавание",
       other: "Другое"
     };
-    const catLabel = labels[entry.category] || entry.category;
+    const safeCat = String(labels[entry.category] || entry.category).replace(/[\r\n]+/g, " ").trim();
+    const safeVersion = entry.appVersion ? String(entry.appVersion).replace(/[\r\n]+/g, " ").trim() : "";
     const lines = [
-      "Категория: " + catLabel,
-      entry.appVersion ? ("Версия: " + entry.appVersion) : "",
+      "Категория: " + safeCat,
+      safeVersion ? ("Версия: " + safeVersion) : "",
       entry.mode ? ("Режим: " + entry.mode) : "",
       entry.discordTag ? ("Discord: " + entry.discordTag + (entry.discordId ? " (" + entry.discordId + ")" : "")) : "",
       entry.contact ? ("Контакт: " + entry.contact) : "",
@@ -191,7 +219,7 @@ async function forwardFeedbackEmail(apiKey, toEmail, entry, screenshotBase64) {
     const payload = {
       from: "DotaDrafter <onboarding@resend.dev>",
       to: [toEmail],
-      subject: "[DotaDrafter] " + catLabel + (entry.appVersion ? " (v" + entry.appVersion + ")" : ""),
+      subject: "[DotaDrafter] " + safeCat + (safeVersion ? " (v" + safeVersion + ")" : ""),
       text: lines.join("\n")
     };
     if (screenshotBase64) {
@@ -274,7 +302,13 @@ export default {
       const kvKey = "u:" + user.id;
 
       if (method === "GET") {
-        const stored = await env.SETTINGS_KV.get(kvKey, "json");
+        let stored = null;
+        try {
+          stored = await env.SETTINGS_KV.get(kvKey, "json");
+        } catch (err) {
+          logJson("error", { event: "settings_kv_corrupt", userId: user.id, error: String(err && err.message || err) });
+          stored = null;
+        }
         logJson("info", { event: "settings_get", userId: user.id, found: Boolean(stored) });
         return jsonResp({ ok: true, user: user, settings: stored || null });
       }
@@ -306,7 +340,7 @@ export default {
         return jsonResp({ ok: false, error: parsed.error }, parsed.error === "payload_too_large" ? 413 : 400);
       }
       const d = parsed.data;
-      if (!d || typeof d !== "object") return jsonResp({ ok: false, error: "invalid_feedback" }, 400);
+      if (!d || typeof d !== "object" || Array.isArray(d)) return jsonResp({ ok: false, error: "invalid_feedback" }, 400);
 
       const message = typeof d.message === "string" ? d.message.trim() : "";
       if (message.length < 3 || message.length > 2000) {
@@ -314,17 +348,22 @@ export default {
       }
       const category = FEEDBACK_CATEGORIES.has(d.category) ? d.category : "other";
       const contact = typeof d.contact === "string" ? d.contact.trim().slice(0, 120) : "";
-      const appVersion = typeof d.appVersion === "string" ? d.appVersion.trim().slice(0, 32) : "";
-      const mode = typeof d.mode === "string" ? d.mode.trim().slice(0, 32) : "";
+      const appVersion = typeof d.appVersion === "string" ? d.appVersion.replace(/[\r\n]+/g, " ").trim().slice(0, 32) : "";
+      const mode = typeof d.mode === "string" ? d.mode.replace(/[\r\n]+/g, " ").trim().slice(0, 32) : "";
 
-      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-      const ipHash = (await sha256Hex("dd-fb:" + ip)).slice(0, 24);
-      const rlKey = "rl:" + ipHash;
-      const curCount = Number(await env.SETTINGS_KV.get(rlKey) || "0");
-      if (curCount >= FEEDBACK_RATE_LIMIT) {
-        return jsonResp({ ok: false, error: "rate_limited" }, 429);
+      const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+      const xff = (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim();
+      const ip = cfIp || xff;
+      if (ip) {
+        const ipHash = (await sha256Hex("dd-fb:" + ip)).slice(0, 24);
+        const rlKey = "rl:" + ipHash;
+        const curCount = Number(await env.SETTINGS_KV.get(rlKey) || "0");
+        const safeCount = Number.isFinite(curCount) && curCount > 0 ? curCount : 0;
+        if (safeCount >= FEEDBACK_RATE_LIMIT) {
+          return jsonResp({ ok: false, error: "rate_limited" }, 429);
+        }
+        await env.SETTINGS_KV.put(rlKey, String(safeCount + 1), { expirationTtl: 3600 });
       }
-      await env.SETTINGS_KV.put(rlKey, String(curCount + 1), { expirationTtl: 3600 });
 
       const token = extractBearer(request);
       const user = token ? await verifyDiscordUser(token) : null;
@@ -332,7 +371,11 @@ export default {
       let screenshotBase64 = "";
       if (typeof d.screenshotBase64 === "string" && d.screenshotBase64.length > 100 && d.screenshotBase64.length <= MAX_SCREENSHOT_B64_LEN) {
         const cleaned = d.screenshotBase64.trim();
-        if (/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+        if (cleaned.length > 100 &&
+            cleaned.length <= MAX_SCREENSHOT_B64_LEN &&
+            cleaned.length % 4 === 0 &&
+            cleaned.startsWith("/9j/") &&
+            /^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
           screenshotBase64 = cleaned;
         }
       }

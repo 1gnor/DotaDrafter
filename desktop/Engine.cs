@@ -225,6 +225,7 @@ namespace KiruyhaDraft
         private Dictionary<string, List<CounterEntry>> counteredByMap = new Dictionary<string, List<CounterEntry>>();
 
         private readonly object cacheLock = new object();
+        private readonly object cacheFileLock = new object();
         private Dictionary<int, MatchupCacheEntry> matchupCache = new Dictionary<int, MatchupCacheEntry>();
         private HashSet<int> inflight = new HashSet<int>();
         private string cacheFilePath;
@@ -256,160 +257,372 @@ namespace KiruyhaDraft
 
         private void LoadData(string baseDir)
         {
-            string json = null;
-            string diskPath = Path.Combine(baseDir, "data", "native_data.json");
-            if (File.Exists(diskPath)) json = File.ReadAllText(diskPath, Encoding.UTF8);
-            else json = EmbeddedAssets.GetText("data/native_data.json");
-            if (string.IsNullOrEmpty(json)) return;
-            json = json.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
-
-            JavaScriptSerializer js = new JavaScriptSerializer();
-            js.MaxJsonLength = 20 * 1024 * 1024;
-            Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(json);
-
-            // Heroes
-            System.Collections.ArrayList hArr = root["heroes"] as System.Collections.ArrayList;
-            if (hArr != null)
+            bool loaded = false;
+            try
             {
-                foreach (object o in hArr)
+                if (!string.IsNullOrEmpty(baseDir))
                 {
-                    Dictionary<string, object> d = o as Dictionary<string, object>;
-                    HeroData h = new HeroData();
-                    h.id = Convert.ToInt32(d["id"]);
-                    h.slug = Convert.ToString(d["slug"]);
-                    h.name = Convert.ToString(d["name"]);
-                    h.attr = Convert.ToString(d["attr"]);
-                    h.attackType = d.ContainsKey("attackType") ? Convert.ToString(d["attackType"]) : "";
-                    h.img = Convert.ToString(d["img"]);
-                    h.icon = d.ContainsKey("icon") ? Convert.ToString(d["icon"]) : "";
-                    h.pubWr = d.ContainsKey("pubWr") ? Convert.ToDouble(d["pubWr"]) : 50;
-                    h.immWr = d.ContainsKey("immWr") ? Convert.ToDouble(d["immWr"]) : h.pubWr;
-                    h.proWr = d.ContainsKey("proWr") ? Convert.ToDouble(d["proWr"]) : h.immWr;
-                    h.roles = ToStringList(d.ContainsKey("roles") ? d["roles"] : null);
-                    Heroes.Add(h);
-                    HeroById[h.id] = h;
-                    HeroByName[h.name] = h;
+                    string diskPath = Path.Combine(baseDir, "data", "native_data.json");
+                    if (File.Exists(diskPath))
+                    {
+                        string diskJson = File.ReadAllText(diskPath, Encoding.UTF8);
+                        loaded = TryLoadDataFromJson(diskJson);
+                    }
+                }
+            }
+            catch
+            {
+                loaded = false;
+            }
+
+            if (!loaded)
+            {
+                try
+                {
+                    string embJson = EmbeddedAssets.GetText("data/native_data.json");
+                    loaded = TryLoadDataFromJson(embJson);
+                }
+                catch
+                {
+                    loaded = false;
                 }
             }
 
-            // Items
-            Dictionary<string, object> iDict = root["items"] as Dictionary<string, object>;
-            if (iDict != null)
-            {
-                foreach (KeyValuePair<string, object> kv in iDict)
-                {
-                    Dictionary<string, object> d = kv.Value as Dictionary<string, object>;
-                    ItemData it = new ItemData();
-                    it.key = Convert.ToString(d["key"]);
-                    it.name = Convert.ToString(d["name"]);
-                    it.cost = d.ContainsKey("cost") ? Convert.ToInt32(d["cost"]) : 0;
-                    it.img = Convert.ToString(d["img"]);
-                    Items[kv.Key] = it;
-                }
-            }
+            EnsureDataDefaults();
+        }
 
-            // Profiles
-            Dictionary<string, object> pDict = root["profiles"] as Dictionary<string, object>;
-            if (pDict != null)
+        private void EnsureDataDefaults()
+        {
+            if (Axes.Count == 0)
             {
-                foreach (KeyValuePair<string, object> kv in pDict)
-                {
-                    Dictionary<string, object> d = kv.Value as Dictionary<string, object>;
-                    HeroProfile hp = new HeroProfile();
-                    hp.pos = ToIntList(d.ContainsKey("pos") ? d["pos"] : null);
-                    hp.s = ToDoubleList(d.ContainsKey("s") ? d["s"] : null);
-                    hp.t = ToStringList(d.ContainsKey("t") ? d["t"] : null);
-                    hp.ru = ToStringList(d.ContainsKey("ru") ? d["ru"] : null);
-                    Profiles[kv.Key] = hp;
-                }
-            }
-
-            // Synergies
-            System.Collections.ArrayList sArr = root["synergies"] as System.Collections.ArrayList;
-            if (sArr != null)
-            {
-                foreach (object o in sArr)
-                {
-                    Dictionary<string, object> d = o as Dictionary<string, object>;
-                    SynergyEntry se = new SynergyEntry();
-                    se.a = Convert.ToString(d["a"]);
-                    se.b = Convert.ToString(d["b"]);
-                    se.w = Convert.ToDouble(d["w"]);
-                    se.reason = Convert.ToString(d["reason"]);
-                    Synergies.Add(se);
-                    AddToDictList(synergyMap, se.a, se);
-                    AddToDictList(synergyMap, se.b, new SynergyEntry { a = se.b, b = se.a, w = se.w, reason = se.reason });
-                }
-            }
-
-            // Counters
-            System.Collections.ArrayList cArr = root["counters"] as System.Collections.ArrayList;
-            if (cArr != null)
-            {
-                foreach (object o in cArr)
-                {
-                    Dictionary<string, object> d = o as Dictionary<string, object>;
-                    CounterEntry ce = new CounterEntry();
-                    ce.from = Convert.ToString(d["from"]);
-                    ce.to = Convert.ToString(d["to"]);
-                    ce.w = Convert.ToDouble(d["w"]);
-                    ce.reason = Convert.ToString(d["reason"]);
-                    Counters.Add(ce);
-                    AddToDictList(countersMap, ce.from, ce);
-                    AddToDictList(counteredByMap, ce.to, ce);
-                }
-            }
-
-            // Tag item rules
-            System.Collections.ArrayList trArr = root["tagItemRules"] as System.Collections.ArrayList;
-            if (trArr != null)
-            {
-                foreach (object o in trArr)
-                {
-                    Dictionary<string, object> d = o as Dictionary<string, object>;
-                    TagItemRule r = new TagItemRule();
-                    r.tag = Convert.ToString(d["tag"]);
-                    r.items = ToItemRuleList(d.ContainsKey("items") ? d["items"] : null);
-                    TagItemRules.Add(r);
-                }
-            }
-
-            // Hero item overrides
-            Dictionary<string, object> ovDict = root["heroItemOverrides"] as Dictionary<string, object>;
-            if (ovDict != null)
-            {
-                foreach (KeyValuePair<string, object> kv in ovDict)
-                {
-                    HeroItemOverrides[kv.Key] = ToItemRuleList(kv.Value);
-                }
-            }
-
-            // Axes
-            System.Collections.ArrayList axArr = root["axes"] as System.Collections.ArrayList;
-            if (axArr != null)
-            {
-                foreach (object o in axArr)
-                {
-                    Dictionary<string, object> d = o as Dictionary<string, object>;
-                    Axes.Add(new AxisDef { key = Convert.ToString(d["key"]), label = Convert.ToString(d["label"]) });
-                }
-            }
-
-            // Pos labels
-            Dictionary<string, object> plDict = root["posLabels"] as Dictionary<string, object>;
-            if (plDict != null)
-            {
-                foreach (KeyValuePair<string, object> kv in plDict)
-                {
-                    int k;
-                    if (int.TryParse(kv.Key, out k)) PosLabels[k] = Convert.ToString(kv.Value);
-                }
+                Axes.Add(new AxisDef { key = "ctrl", label = "Контроль" });
+                Axes.Add(new AxisDef { key = "tf", label = "Тимфайт" });
+                Axes.Add(new AxisDef { key = "push", label = "Пуш" });
+                Axes.Add(new AxisDef { key = "early", label = "Ранняя игра" });
+                Axes.Add(new AxisDef { key = "late", label = "Лейтгейм" });
+                Axes.Add(new AxisDef { key = "phys", label = "Физ. урон" });
+                Axes.Add(new AxisDef { key = "magic", label = "Маг. урон" });
+                Axes.Add(new AxisDef { key = "surv", label = "Выживаемость" });
             }
             if (!PosLabels.ContainsKey(1)) PosLabels[1] = "Керри";
             if (!PosLabels.ContainsKey(2)) PosLabels[2] = "Мид";
             if (!PosLabels.ContainsKey(3)) PosLabels[3] = "Оффлейн";
             if (!PosLabels.ContainsKey(4)) PosLabels[4] = "Четверка";
             if (!PosLabels.ContainsKey(5)) PosLabels[5] = "Пятерка";
+        }
+
+        private bool TryLoadDataFromJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return false;
+            json = json.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+            if (json.Length == 0 || json[0] != '{') return false;
+
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            js.MaxJsonLength = 20 * 1024 * 1024;
+            Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(json);
+            if (root == null) return false;
+
+            List<HeroData> tmpHeroes = new List<HeroData>();
+            Dictionary<int, HeroData> tmpHeroById = new Dictionary<int, HeroData>();
+            Dictionary<string, HeroData> tmpHeroByName = new Dictionary<string, HeroData>();
+            Dictionary<string, ItemData> tmpItems = new Dictionary<string, ItemData>();
+            Dictionary<string, HeroProfile> tmpProfiles = new Dictionary<string, HeroProfile>();
+            List<SynergyEntry> tmpSynergies = new List<SynergyEntry>();
+            Dictionary<string, List<SynergyEntry>> tmpSynergyMap = new Dictionary<string, List<SynergyEntry>>();
+            List<CounterEntry> tmpCounters = new List<CounterEntry>();
+            Dictionary<string, List<CounterEntry>> tmpCountersMap = new Dictionary<string, List<CounterEntry>>();
+            Dictionary<string, List<CounterEntry>> tmpCounteredByMap = new Dictionary<string, List<CounterEntry>>();
+            List<TagItemRule> tmpTagItemRules = new List<TagItemRule>();
+            Dictionary<string, List<ItemRuleSpec>> tmpHeroItemOverrides = new Dictionary<string, List<ItemRuleSpec>>();
+            List<AxisDef> tmpAxes = new List<AxisDef>();
+            Dictionary<int, string> tmpPosLabels = new Dictionary<int, string>();
+
+            // Heroes
+            object heroesObj;
+            System.Collections.ArrayList hArr = root.TryGetValue("heroes", out heroesObj) ? heroesObj as System.Collections.ArrayList : null;
+            if (hArr == null || hArr.Count == 0) return false;
+            foreach (object o in hArr)
+            {
+                Dictionary<string, object> d = o as Dictionary<string, object>;
+                if (d == null) continue;
+                try
+                {
+                    if (!d.ContainsKey("id") || !d.ContainsKey("name") || d["id"] == null || d["name"] == null) continue;
+                    string hName = Convert.ToString(d["name"]);
+                    if (string.IsNullOrEmpty(hName)) continue;
+                    HeroData h = new HeroData();
+                    h.id = Convert.ToInt32(d["id"]);
+                    if (h.id <= 0) continue;
+                    h.slug = d.ContainsKey("slug") && d["slug"] != null ? Convert.ToString(d["slug"]) : "";
+                    h.name = hName;
+                    h.attr = d.ContainsKey("attr") && d["attr"] != null ? Convert.ToString(d["attr"]) : "";
+                    h.attackType = d.ContainsKey("attackType") && d["attackType"] != null ? Convert.ToString(d["attackType"]) : "";
+                    h.img = d.ContainsKey("img") && d["img"] != null ? Convert.ToString(d["img"]) : "";
+                    h.icon = d.ContainsKey("icon") && d["icon"] != null ? Convert.ToString(d["icon"]) : "";
+                    h.pubWr = GetSafeDouble(d, "pubWr", 50);
+                    h.immWr = GetSafeDouble(d, "immWr", h.pubWr);
+                    h.proWr = GetSafeDouble(d, "proWr", h.immWr);
+                    h.roles = ToStringList(d.ContainsKey("roles") ? d["roles"] : null);
+                    tmpHeroes.Add(h);
+                    tmpHeroById[h.id] = h;
+                    tmpHeroByName[h.name] = h;
+                }
+                catch { }
+            }
+            if (tmpHeroes.Count == 0) return false;
+
+            // Items
+            object itemsObj;
+            Dictionary<string, object> iDict = root.TryGetValue("items", out itemsObj) ? itemsObj as Dictionary<string, object> : null;
+            if (iDict != null)
+            {
+                foreach (KeyValuePair<string, object> kv in iDict)
+                {
+                    Dictionary<string, object> d = kv.Value as Dictionary<string, object>;
+                    if (d == null) continue;
+                    try
+                    {
+                        string key = d.ContainsKey("key") && d["key"] != null ? Convert.ToString(d["key"]) : kv.Key;
+                        if (string.IsNullOrEmpty(key)) continue;
+                        ItemData it = new ItemData();
+                        it.key = key;
+                        it.name = d.ContainsKey("name") && d["name"] != null ? Convert.ToString(d["name"]) : key;
+                        it.cost = d.ContainsKey("cost") && d["cost"] != null ? Convert.ToInt32(d["cost"]) : 0;
+                        it.img = d.ContainsKey("img") && d["img"] != null ? Convert.ToString(d["img"]) : "";
+                        tmpItems[kv.Key] = it;
+                    }
+                    catch { }
+                }
+            }
+
+            // Profiles
+            object profilesObj;
+            Dictionary<string, object> pDict = root.TryGetValue("profiles", out profilesObj) ? profilesObj as Dictionary<string, object> : null;
+            if (pDict != null)
+            {
+                foreach (KeyValuePair<string, object> kv in pDict)
+                {
+                    Dictionary<string, object> d = kv.Value as Dictionary<string, object>;
+                    if (d == null) continue;
+                    try
+                    {
+                        HeroProfile hp = new HeroProfile();
+                        hp.pos = ToIntList(d.ContainsKey("pos") ? d["pos"] : null);
+                        hp.s = ToDoubleList(d.ContainsKey("s") ? d["s"] : null);
+                        hp.t = ToStringList(d.ContainsKey("t") ? d["t"] : null);
+                        hp.ru = ToStringList(d.ContainsKey("ru") ? d["ru"] : null);
+                        tmpProfiles[kv.Key] = hp;
+                    }
+                    catch { }
+                }
+            }
+
+            // Synergies
+            object synObj;
+            System.Collections.ArrayList sArr = root.TryGetValue("synergies", out synObj) ? synObj as System.Collections.ArrayList : null;
+            if (sArr != null)
+            {
+                foreach (object o in sArr)
+                {
+                    Dictionary<string, object> d = o as Dictionary<string, object>;
+                    if (d == null) continue;
+                    try
+                    {
+                        string a = d.ContainsKey("a") && d["a"] != null ? Convert.ToString(d["a"]) : "";
+                        string b = d.ContainsKey("b") && d["b"] != null ? Convert.ToString(d["b"]) : "";
+                        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) continue;
+                        SynergyEntry se = new SynergyEntry();
+                        se.a = a;
+                        se.b = b;
+                        se.w = GetSafeDouble(d, "w", 0);
+                        se.reason = d.ContainsKey("reason") && d["reason"] != null ? Convert.ToString(d["reason"]) : "";
+                        tmpSynergies.Add(se);
+                        AddToDictList(tmpSynergyMap, se.a, se);
+                        AddToDictList(tmpSynergyMap, se.b, new SynergyEntry { a = se.b, b = se.a, w = se.w, reason = se.reason });
+                    }
+                    catch { }
+                }
+            }
+
+            // Counters
+            object cntObj;
+            System.Collections.ArrayList cArr = root.TryGetValue("counters", out cntObj) ? cntObj as System.Collections.ArrayList : null;
+            if (cArr != null)
+            {
+                foreach (object o in cArr)
+                {
+                    Dictionary<string, object> d = o as Dictionary<string, object>;
+                    if (d == null) continue;
+                    try
+                    {
+                        string from = d.ContainsKey("from") && d["from"] != null ? Convert.ToString(d["from"]) : "";
+                        string to = d.ContainsKey("to") && d["to"] != null ? Convert.ToString(d["to"]) : "";
+                        if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to)) continue;
+                        CounterEntry ce = new CounterEntry();
+                        ce.from = from;
+                        ce.to = to;
+                        ce.w = GetSafeDouble(d, "w", 0);
+                        ce.reason = d.ContainsKey("reason") && d["reason"] != null ? Convert.ToString(d["reason"]) : "";
+                        tmpCounters.Add(ce);
+                        AddToDictList(tmpCountersMap, ce.from, ce);
+                        AddToDictList(tmpCounteredByMap, ce.to, ce);
+                    }
+                    catch { }
+                }
+            }
+
+            // Tag item rules
+            object trObj;
+            System.Collections.ArrayList trArr = root.TryGetValue("tagItemRules", out trObj) ? trObj as System.Collections.ArrayList : null;
+            if (trArr != null)
+            {
+                foreach (object o in trArr)
+                {
+                    Dictionary<string, object> d = o as Dictionary<string, object>;
+                    if (d == null) continue;
+                    try
+                    {
+                        string tag = d.ContainsKey("tag") && d["tag"] != null ? Convert.ToString(d["tag"]) : "";
+                        if (string.IsNullOrEmpty(tag)) continue;
+                        TagItemRule r = new TagItemRule();
+                        r.tag = tag;
+                        r.items = ToItemRuleList(d.ContainsKey("items") ? d["items"] : null);
+                        tmpTagItemRules.Add(r);
+                    }
+                    catch { }
+                }
+            }
+
+            // Hero item overrides
+            object ovObj;
+            Dictionary<string, object> ovDict = root.TryGetValue("heroItemOverrides", out ovObj) ? ovObj as Dictionary<string, object> : null;
+            if (ovDict != null)
+            {
+                foreach (KeyValuePair<string, object> kv in ovDict)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key))
+                        tmpHeroItemOverrides[kv.Key] = ToItemRuleList(kv.Value);
+                }
+            }
+
+            // Axes
+            object axObj;
+            System.Collections.ArrayList axArr = root.TryGetValue("axes", out axObj) ? axObj as System.Collections.ArrayList : null;
+            if (axArr == null || axArr.Count == 0) return false;
+            foreach (object o in axArr)
+            {
+                Dictionary<string, object> d = o as Dictionary<string, object>;
+                if (d == null) continue;
+                try
+                {
+                    string key = d.ContainsKey("key") && d["key"] != null ? Convert.ToString(d["key"]) : "";
+                    if (string.IsNullOrEmpty(key)) continue;
+                    string label = d.ContainsKey("label") && d["label"] != null ? Convert.ToString(d["label"]) : key;
+                    tmpAxes.Add(new AxisDef { key = key, label = label });
+                }
+                catch { }
+            }
+            if (tmpAxes.Count == 0) return false;
+
+            // Pos labels
+            object plObj;
+            Dictionary<string, object> plDict = root.TryGetValue("posLabels", out plObj) ? plObj as Dictionary<string, object> : null;
+            if (plDict != null)
+            {
+                foreach (KeyValuePair<string, object> kv in plDict)
+                {
+                    int k;
+                    if (int.TryParse(kv.Key, out k) && kv.Value != null)
+                        tmpPosLabels[k] = Convert.ToString(kv.Value);
+                }
+            }
+
+            Heroes = tmpHeroes;
+            HeroById = tmpHeroById;
+            HeroByName = tmpHeroByName;
+            Items = tmpItems;
+            Profiles = tmpProfiles;
+            Synergies = tmpSynergies;
+            synergyMap = tmpSynergyMap;
+            Counters = tmpCounters;
+            countersMap = tmpCountersMap;
+            counteredByMap = tmpCounteredByMap;
+            TagItemRules = tmpTagItemRules;
+            HeroItemOverrides = tmpHeroItemOverrides;
+            Axes = tmpAxes;
+            PosLabels = tmpPosLabels;
+            return true;
+        }
+
+        private static double GetSafeDouble(Dictionary<string, object> d, string key, double fallback)
+        {
+            object val;
+            if (d == null || !d.TryGetValue(key, out val) || val == null) return fallback;
+            try
+            {
+                double v = Convert.ToDouble(val);
+                if (double.IsNaN(v) || double.IsInfinity(v)) return fallback;
+                return v;
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        private static double GetAxis(TeamAnalysis ta, string key)
+        {
+            double v;
+            if (ta == null || ta.AxesRaw == null || !ta.AxesRaw.TryGetValue(key, out v)) return 0;
+            if (double.IsNaN(v) || double.IsInfinity(v)) return 0;
+            return v;
+        }
+
+        private static double GetAxisScore(HeroProfile p, int idx)
+        {
+            if (p == null || p.s == null || idx < 0 || idx >= p.s.Count) return 0;
+            double v = p.s[idx];
+            if (double.IsNaN(v) || double.IsInfinity(v)) return 0;
+            return v;
+        }
+
+        private static List<HeroData> DedupHeroes(List<HeroData> src)
+        {
+            List<HeroData> res = new List<HeroData>();
+            if (src == null) return res;
+            HashSet<int> seen = new HashSet<int>();
+            foreach (HeroData h in src)
+            {
+                if (h == null || string.IsNullOrEmpty(h.name)) continue;
+                if (seen.Add(h.id)) res.Add(h);
+            }
+            return res;
+        }
+
+        private static void AtomicWriteAllText(string path, string content, Encoding enc)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(tmp, content, enc);
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, null); }
+                    catch { File.Copy(tmp, path, true); }
+                }
+                else
+                {
+                    try { File.Move(tmp, path); }
+                    catch { File.Copy(tmp, path, true); }
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
 
         private static void AddToDictList<T>(Dictionary<string, List<T>> dict, string key, T val)
@@ -427,7 +640,13 @@ namespace KiruyhaDraft
         {
             List<string> res = new List<string>();
             System.Collections.ArrayList arr = obj as System.Collections.ArrayList;
-            if (arr != null) foreach (object x in arr) res.Add(Convert.ToString(x));
+            if (arr != null)
+            {
+                foreach (object x in arr)
+                {
+                    if (x != null) res.Add(Convert.ToString(x));
+                }
+            }
             return res;
         }
 
@@ -435,7 +654,14 @@ namespace KiruyhaDraft
         {
             List<int> res = new List<int>();
             System.Collections.ArrayList arr = obj as System.Collections.ArrayList;
-            if (arr != null) foreach (object x in arr) res.Add(Convert.ToInt32(x));
+            if (arr != null)
+            {
+                foreach (object x in arr)
+                {
+                    if (x == null) continue;
+                    try { res.Add(Convert.ToInt32(x)); } catch { }
+                }
+            }
             return res;
         }
 
@@ -443,7 +669,19 @@ namespace KiruyhaDraft
         {
             List<double> res = new List<double>();
             System.Collections.ArrayList arr = obj as System.Collections.ArrayList;
-            if (arr != null) foreach (object x in arr) res.Add(Convert.ToDouble(x));
+            if (arr != null)
+            {
+                foreach (object x in arr)
+                {
+                    if (x == null) continue;
+                    try
+                    {
+                        double v = Convert.ToDouble(x);
+                        if (!double.IsNaN(v) && !double.IsInfinity(v)) res.Add(v);
+                    }
+                    catch { }
+                }
+            }
             return res;
         }
 
@@ -457,13 +695,19 @@ namespace KiruyhaDraft
                 {
                     Dictionary<string, object> d = x as Dictionary<string, object>;
                     if (d == null) continue;
-                    res.Add(new ItemRuleSpec
+                    try
                     {
-                        key = Convert.ToString(d["key"]),
-                        prio = Convert.ToString(d["prio"]),
-                        who = Convert.ToString(d["who"]),
-                        why = Convert.ToString(d["why"])
-                    });
+                        string key = d.ContainsKey("key") && d["key"] != null ? Convert.ToString(d["key"]) : "";
+                        if (string.IsNullOrEmpty(key)) continue;
+                        res.Add(new ItemRuleSpec
+                        {
+                            key = key,
+                            prio = d.ContainsKey("prio") && d["prio"] != null ? Convert.ToString(d["prio"]) : "sit",
+                            who = d.ContainsKey("who") && d["who"] != null ? Convert.ToString(d["who"]) : "",
+                            why = d.ContainsKey("why") && d["why"] != null ? Convert.ToString(d["why"]) : ""
+                        });
+                    }
+                    catch { }
                 }
             }
             return res;
@@ -472,14 +716,22 @@ namespace KiruyhaDraft
         public HeroProfile GetProfile(HeroData hero)
         {
             HeroProfile hp;
-            if (hero != null && Profiles.TryGetValue(hero.name, out hp)) return hp;
+            if (hero != null && !string.IsNullOrEmpty(hero.name) && Profiles.TryGetValue(hero.name, out hp) && hp != null)
+            {
+                if (hp.pos == null) hp.pos = new List<int>();
+                if (hp.s == null) hp.s = new List<double>();
+                if (hp.t == null) hp.t = new List<string>();
+                if (hp.ru == null) hp.ru = new List<string>();
+                return hp;
+            }
             HeroProfile fb = new HeroProfile();
-            bool isCarry = hero != null && hero.roles.Contains("Carry");
-            bool isSup = hero != null && hero.roles.Contains("Support");
-            bool isNuke = hero != null && hero.roles.Contains("Nuker");
-            bool isDis = hero != null && hero.roles.Contains("Disabler");
-            bool isPush = hero != null && hero.roles.Contains("Pusher");
-            bool isDur = hero != null && hero.roles.Contains("Durable");
+            List<string> roles = hero != null ? hero.roles : null;
+            bool isCarry = roles != null && roles.Contains("Carry");
+            bool isSup = roles != null && roles.Contains("Support");
+            bool isNuke = roles != null && roles.Contains("Nuker");
+            bool isDis = roles != null && roles.Contains("Disabler");
+            bool isPush = roles != null && roles.Contains("Pusher");
+            bool isDur = roles != null && roles.Contains("Durable");
             if (isCarry) { fb.pos.Add(1); fb.pos.Add(2); }
             else if (isSup) { fb.pos.Add(4); fb.pos.Add(5); }
             else { fb.pos.Add(3); fb.pos.Add(2); }
@@ -507,7 +759,9 @@ namespace KiruyhaDraft
         public double GetWinrate(HeroData h)
         {
             if (h == null) return 50;
-            return h.immWr > 0 ? h.immWr : (h.pubWr > 0 ? h.pubWr : 50);
+            if (!double.IsNaN(h.immWr) && !double.IsInfinity(h.immWr) && h.immWr > 0) return h.immWr;
+            if (!double.IsNaN(h.pubWr) && !double.IsInfinity(h.pubWr) && h.pubWr > 0) return h.pubWr;
+            return 50;
         }
 
         // ===== OpenDota Matchups Background Cache =====
@@ -520,27 +774,35 @@ namespace KiruyhaDraft
         {
             try
             {
-                if (!File.Exists(wrCacheFilePath)) return;
-                string json = File.ReadAllText(wrCacheFilePath, Encoding.UTF8).TrimStart('\uFEFF');
+                string json;
+                lock (cacheFileLock)
+                {
+                    if (string.IsNullOrEmpty(wrCacheFilePath) || !File.Exists(wrCacheFilePath)) return;
+                    json = File.ReadAllText(wrCacheFilePath, Encoding.UTF8).TrimStart('\uFEFF');
+                }
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(json);
                 if (root == null || !root.ContainsKey("heroes")) return;
                 Dictionary<string, object> map = root["heroes"] as Dictionary<string, object>;
                 if (map == null) return;
-                foreach (var kv in map)
+                foreach (KeyValuePair<string, object> kv in map)
                 {
-                    int id;
-                    if (!int.TryParse(kv.Key, out id)) continue;
-                    HeroData h;
-                    if (!HeroById.TryGetValue(id, out h)) continue;
-                    System.Collections.ArrayList arr = kv.Value as System.Collections.ArrayList;
-                    if (arr != null && arr.Count >= 2)
+                    try
                     {
-                        double pw = Convert.ToDouble(arr[0]);
-                        double iw = Convert.ToDouble(arr[1]);
-                        if (pw >= 30 && pw <= 70) h.pubWr = pw;
-                        if (iw >= 30 && iw <= 70) h.immWr = iw;
+                        int id;
+                        if (!int.TryParse(kv.Key, out id)) continue;
+                        HeroData h;
+                        if (!HeroById.TryGetValue(id, out h) || h == null) continue;
+                        System.Collections.ArrayList arr = kv.Value as System.Collections.ArrayList;
+                        if (arr != null && arr.Count >= 2 && arr[0] != null && arr[1] != null)
+                        {
+                            double pw = Convert.ToDouble(arr[0]);
+                            double iw = Convert.ToDouble(arr[1]);
+                            if (!double.IsNaN(pw) && !double.IsInfinity(pw) && pw >= 30 && pw <= 70) h.pubWr = pw;
+                            if (!double.IsNaN(iw) && !double.IsInfinity(iw) && iw >= 30 && iw <= 70) h.immWr = iw;
+                        }
                     }
+                    catch { }
                 }
             }
             catch { }
@@ -550,7 +812,7 @@ namespace KiruyhaDraft
         {
             try
             {
-                if (File.Exists(wrCacheFilePath))
+                if (!string.IsNullOrEmpty(wrCacheFilePath) && File.Exists(wrCacheFilePath))
                 {
                     long ageMs = (long)(DateTime.UtcNow - File.GetLastWriteTimeUtc(wrCacheFilePath)).TotalMilliseconds;
                     if (ageMs >= 0 && ageMs < WrCacheTtlMs) return;
@@ -568,11 +830,19 @@ namespace KiruyhaDraft
                     req.ReadWriteTimeout = 8000;
                     req.UserAgent = "DotaDrafter/1.0";
                     string body;
-                    using (WebResponse resp = req.GetResponse())
-                    using (Stream rs = resp.GetResponseStream())
-                    using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                    try
                     {
-                        body = sr.ReadToEnd();
+                        using (WebResponse resp = req.GetResponse())
+                        using (Stream rs = resp.GetResponseStream())
+                        using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                        {
+                            body = sr.ReadToEnd();
+                        }
+                    }
+                    catch (WebException wex)
+                    {
+                        if (wex.Response != null) { try { wex.Response.Close(); } catch { } }
+                        return;
                     }
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     js.MaxJsonLength = 10 * 1024 * 1024;
@@ -583,33 +853,48 @@ namespace KiruyhaDraft
                     bool changed = false;
                     foreach (object o in rows)
                     {
-                        Dictionary<string, object> r = o as Dictionary<string, object>;
-                        if (r == null || !r.ContainsKey("id")) continue;
-                        int id = Convert.ToInt32(r["id"]);
-                        HeroData h;
-                        if (!HeroById.TryGetValue(id, out h)) continue;
+                        try
+                        {
+                            Dictionary<string, object> r = o as Dictionary<string, object>;
+                            if (r == null || !r.ContainsKey("id") || r["id"] == null) continue;
+                            int id = Convert.ToInt32(r["id"]);
+                            HeroData h;
+                            if (!HeroById.TryGetValue(id, out h) || h == null) continue;
 
-                        double pubP = r.ContainsKey("pub_pick") ? Convert.ToDouble(r["pub_pick"]) : 0;
-                        double pubW = r.ContainsKey("pub_win") ? Convert.ToDouble(r["pub_win"]) : 0;
-                        double pubWr = pubP >= 200 ? Math.Round((pubW / pubP) * 10000.0) / 100.0 : h.pubWr;
+                            double pubP = GetSafeDouble(r, "pub_pick", 0);
+                            double pubW = GetSafeDouble(r, "pub_win", 0);
+                            double pubWr = pubP >= 200 ? Math.Round((pubW / pubP) * 10000.0) / 100.0 : h.pubWr;
 
-                        double immP = r.ContainsKey("7_pick") ? Convert.ToDouble(r["7_pick"]) : 0;
-                        double immW = r.ContainsKey("7_win") ? Convert.ToDouble(r["7_win"]) : 0;
-                        if (r.ContainsKey("8_pick")) { immP += Convert.ToDouble(r["8_pick"]); immW += Convert.ToDouble(r["8_win"]); }
-                        double immWr = immP >= 200 ? Math.Round((immW / immP) * 10000.0) / 100.0 : pubWr;
+                            double immP = GetSafeDouble(r, "7_pick", 0);
+                            double immW = GetSafeDouble(r, "7_win", 0);
+                            if (r.ContainsKey("8_pick") && r.ContainsKey("8_win"))
+                            {
+                                immP += GetSafeDouble(r, "8_pick", 0);
+                                immW += GetSafeDouble(r, "8_win", 0);
+                            }
+                            double immWr = immP >= 200 ? Math.Round((immW / immP) * 10000.0) / 100.0 : pubWr;
 
-                        if (pubWr >= 30 && pubWr <= 70) { h.pubWr = pubWr; changed = true; }
-                        if (immWr >= 30 && immWr <= 70) { h.immWr = immWr; changed = true; }
-                        saveMap[id.ToString()] = new double[] { h.pubWr, h.immWr };
+                            if (!double.IsNaN(pubWr) && !double.IsInfinity(pubWr) && pubWr >= 30 && pubWr <= 70) { h.pubWr = pubWr; changed = true; }
+                            if (!double.IsNaN(immWr) && !double.IsInfinity(immWr) && immWr >= 30 && immWr <= 70) { h.immWr = immWr; changed = true; }
+                            saveMap[id.ToString()] = new double[] { h.pubWr, h.immWr };
+                        }
+                        catch { }
                     }
                     if (changed)
                     {
                         Dictionary<string, object> outObj = new Dictionary<string, object>();
                         outObj["ts"] = NowMs();
                         outObj["heroes"] = saveMap;
-                        File.WriteAllText(wrCacheFilePath, js.Serialize(outObj), new UTF8Encoding(false));
+                        string serialized = js.Serialize(outObj);
+                        lock (cacheFileLock)
+                        {
+                            AtomicWriteAllText(wrCacheFilePath, serialized, new UTF8Encoding(false));
+                        }
                         Action cb = MatchupCacheUpdated;
-                        if (cb != null) cb();
+                        if (cb != null)
+                        {
+                            try { cb(); } catch { }
+                        }
                     }
                 }
                 catch { }
@@ -620,19 +905,53 @@ namespace KiruyhaDraft
         {
             try
             {
-                if (!File.Exists(cacheFilePath)) return;
-                string json = File.ReadAllText(cacheFilePath, Encoding.UTF8);
+                string json;
+                lock (cacheFileLock)
+                {
+                    if (string.IsNullOrEmpty(cacheFilePath) || !File.Exists(cacheFilePath)) return;
+                    json = File.ReadAllText(cacheFilePath, Encoding.UTF8).TrimStart('\uFEFF');
+                }
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 js.MaxJsonLength = 20 * 1024 * 1024;
-                Dictionary<string, MatchupCacheEntry> raw = js.Deserialize<Dictionary<string, MatchupCacheEntry>>(json);
+                Dictionary<string, object> raw = js.Deserialize<Dictionary<string, object>>(json);
                 if (raw == null) return;
                 lock (cacheLock)
                 {
-                    foreach (KeyValuePair<string, MatchupCacheEntry> kv in raw)
+                    foreach (KeyValuePair<string, object> kv in raw)
                     {
-                        int id;
-                        if (int.TryParse(kv.Key, out id) && kv.Value != null && kv.Value.data != null)
-                            matchupCache[id] = kv.Value;
+                        try
+                        {
+                            int id;
+                            if (!int.TryParse(kv.Key, out id) || id <= 0) continue;
+                            Dictionary<string, object> entryObj = kv.Value as Dictionary<string, object>;
+                            if (entryObj == null) continue;
+                            long ts = 0;
+                            if (entryObj.ContainsKey("ts") && entryObj["ts"] != null)
+                            {
+                                try { ts = Convert.ToInt64(entryObj["ts"]); } catch { ts = 0; }
+                            }
+                            Dictionary<string, object> dataObj = entryObj.ContainsKey("data") ? entryObj["data"] as Dictionary<string, object> : null;
+                            if (dataObj == null) continue;
+
+                            Dictionary<string, int[]> clean = new Dictionary<string, int[]>();
+                            foreach (KeyValuePair<string, object> dk in dataObj)
+                            {
+                                try
+                                {
+                                    System.Collections.ArrayList arr = dk.Value as System.Collections.ArrayList;
+                                    if (arr == null || arr.Count < 2 || arr[0] == null || arr[1] == null) continue;
+                                    int games = Convert.ToInt32(arr[0]);
+                                    if (games <= 0) continue;
+                                    int wins = Convert.ToInt32(arr[1]);
+                                    if (wins < 0) wins = 0;
+                                    else if (wins > games) wins = games;
+                                    clean[dk.Key] = new int[] { games, wins };
+                                }
+                                catch { }
+                            }
+                            matchupCache[id] = new MatchupCacheEntry { ts = ts, data = clean };
+                        }
+                        catch { }
                     }
                 }
             }
@@ -647,25 +966,34 @@ namespace KiruyhaDraft
                 lock (cacheLock)
                 {
                     foreach (KeyValuePair<int, MatchupCacheEntry> kv in matchupCache)
-                        dump[kv.Key.ToString()] = kv.Value;
+                    {
+                        if (kv.Value != null && kv.Value.data != null)
+                            dump[kv.Key.ToString()] = kv.Value;
+                    }
                 }
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 js.MaxJsonLength = 20 * 1024 * 1024;
-                File.WriteAllText(cacheFilePath, js.Serialize(dump), Encoding.UTF8);
+                string serialized = js.Serialize(dump);
+                lock (cacheFileLock)
+                {
+                    AtomicWriteAllText(cacheFilePath, serialized, new UTF8Encoding(false));
+                }
             }
             catch { }
         }
 
         public void SyncMatchupsAsync(List<int> heroIds)
         {
+            if (heroIds == null || heroIds.Count == 0) return;
             List<int> toFetch = new List<int>();
             long now = NowMs();
             lock (cacheLock)
             {
                 foreach (int id in heroIds.Distinct())
                 {
+                    if (id <= 0) continue;
                     MatchupCacheEntry existing;
-                    bool fresh = matchupCache.TryGetValue(id, out existing) && (now - existing.ts < CacheTtlMs);
+                    bool fresh = matchupCache.TryGetValue(id, out existing) && existing != null && (now - existing.ts < CacheTtlMs);
                     if (!fresh && !inflight.Contains(id))
                     {
                         inflight.Add(id);
@@ -682,33 +1010,59 @@ namespace KiruyhaDraft
                 {
                     try
                     {
-                        using (WebClient wc = new WebClient())
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.opendota.com/api/heroes/" + id + "/matchups");
+                        req.Proxy = null;
+                        req.Timeout = 8000;
+                        req.ReadWriteTimeout = 8000;
+                        req.UserAgent = "DotaDrafter/1.0";
+                        string body;
+                        try
                         {
-                            wc.Headers.Add("User-Agent", "DotaDrafter/1.0");
-                            string body = wc.DownloadString("https://api.opendota.com/api/heroes/" + id + "/matchups");
-                            JavaScriptSerializer js = new JavaScriptSerializer();
-                            js.MaxJsonLength = 10 * 1024 * 1024;
-                            System.Collections.ArrayList rows = js.Deserialize<System.Collections.ArrayList>(body);
-                            Dictionary<string, int[]> compact = new Dictionary<string, int[]>();
-                            if (rows != null)
+                            using (WebResponse resp = req.GetResponse())
+                            using (Stream rs = resp.GetResponseStream())
+                            using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
                             {
-                                foreach (object o in rows)
+                                body = sr.ReadToEnd();
+                            }
+                        }
+                        catch (WebException wex)
+                        {
+                            if (wex.Response != null) { try { wex.Response.Close(); } catch { } }
+                            continue;
+                        }
+
+                        JavaScriptSerializer js = new JavaScriptSerializer();
+                        js.MaxJsonLength = 10 * 1024 * 1024;
+                        System.Collections.ArrayList rows = js.Deserialize<System.Collections.ArrayList>(body);
+                        Dictionary<string, int[]> compact = new Dictionary<string, int[]>();
+                        if (rows != null)
+                        {
+                            foreach (object o in rows)
+                            {
+                                try
                                 {
                                     Dictionary<string, object> r = o as Dictionary<string, object>;
-                                    if (r == null) continue;
+                                    if (r == null || !r.ContainsKey("games_played") || !r.ContainsKey("hero_id") || !r.ContainsKey("wins")) continue;
+                                    if (r["games_played"] == null || r["hero_id"] == null || r["wins"] == null) continue;
                                     int g = Convert.ToInt32(r["games_played"]);
                                     if (g >= 20)
                                     {
-                                        compact[Convert.ToString(r["hero_id"])] = new int[] { g, Convert.ToInt32(r["wins"]) };
+                                        int w = Convert.ToInt32(r["wins"]);
+                                        if (w < 0) w = 0;
+                                        else if (w > g) w = g;
+                                        string oppKey = Convert.ToString(r["hero_id"]);
+                                        if (!string.IsNullOrEmpty(oppKey))
+                                            compact[oppKey] = new int[] { g, w };
                                     }
                                 }
+                                catch { }
                             }
-                            lock (cacheLock)
-                            {
-                                matchupCache[id] = new MatchupCacheEntry { ts = NowMs(), data = compact };
-                            }
-                            anyOk = true;
                         }
+                        lock (cacheLock)
+                        {
+                            matchupCache[id] = new MatchupCacheEntry { ts = NowMs(), data = compact };
+                        }
+                        anyOk = true;
                     }
                     catch { }
                     finally
@@ -720,41 +1074,48 @@ namespace KiruyhaDraft
                 {
                     SaveMatchupCache();
                     Action cb = MatchupCacheUpdated;
-                    if (cb != null) cb();
+                    if (cb != null)
+                    {
+                        try { cb(); } catch { }
+                    }
                 }
             });
         }
 
         private double? GetOpenDotaAdvantage(HeroData heroA, HeroData heroB)
         {
+            if (heroA == null || heroB == null) return null;
             Dictionary<string, int[]> dataA = null, dataB = null;
             lock (cacheLock)
             {
                 MatchupCacheEntry eA, eB;
-                if (matchupCache.TryGetValue(heroA.id, out eA)) dataA = eA.data;
-                if (matchupCache.TryGetValue(heroB.id, out eB)) dataB = eB.data;
+                if (matchupCache.TryGetValue(heroA.id, out eA) && eA != null) dataA = eA.data;
+                if (matchupCache.TryGetValue(heroB.id, out eB) && eB != null) dataB = eB.data;
             }
             string keyB = heroB.id.ToString();
             string keyA = heroA.id.ToString();
             double? raw = null;
+            int[] gw;
 
-            if (dataA != null && dataA.ContainsKey(keyB))
+            if (dataA != null && dataA.TryGetValue(keyB, out gw))
             {
-                int[] gw = dataA[keyB];
-                if (gw[0] >= 30)
+                if (gw != null && gw.Length >= 2 && gw[0] >= 30)
                 {
-                    double wr = ((gw[1] + 10.0) / (gw[0] + 20.0)) * 100.0;
+                    int games = gw[0];
+                    int wins = Math.Max(0, Math.Min(games, gw[1]));
+                    double wr = ((wins + 10.0) / (games + 20.0)) * 100.0;
                     double baseA = GetWinrate(heroA);
                     double baseB = GetWinrate(heroB);
                     raw = wr - (50.0 + (baseA - 50.0) * 0.5 - (baseB - 50.0) * 0.5);
                 }
             }
-            else if (dataB != null && dataB.ContainsKey(keyA))
+            else if (dataB != null && dataB.TryGetValue(keyA, out gw))
             {
-                int[] gw = dataB[keyA];
-                if (gw[0] >= 30)
+                if (gw != null && gw.Length >= 2 && gw[0] >= 30)
                 {
-                    double wrB = ((gw[1] + 10.0) / (gw[0] + 20.0)) * 100.0;
+                    int games = gw[0];
+                    int wins = Math.Max(0, Math.Min(games, gw[1]));
+                    double wrB = ((wins + 10.0) / (games + 20.0)) * 100.0;
                     double wrA = 100.0 - wrB;
                     double baseA = GetWinrate(heroA);
                     double baseB = GetWinrate(heroB);
@@ -762,7 +1123,7 @@ namespace KiruyhaDraft
                 }
             }
 
-            if (!raw.HasValue) return null;
+            if (!raw.HasValue || double.IsNaN(raw.Value) || double.IsInfinity(raw.Value)) return null;
             return Math.Max(-7.5, Math.Min(7.5, Math.Round(raw.Value * 10.0) / 10.0));
         }
 
@@ -770,15 +1131,31 @@ namespace KiruyhaDraft
         public PositionInfo AssignPositions(List<HeroData> heroes, Dictionary<int, int> roleOverrides)
         {
             PositionInfo info = new PositionInfo();
+            if (heroes == null || heroes.Count == 0)
+            {
+                for (int p = 1; p <= 5; p++) info.Missing.Add(p);
+                return info;
+            }
             int n = heroes.Count;
             int[] assign = new int[n];
             string[] src = new string[n];
             for (int i = 0; i < n; i++) src[i] = "auto";
 
-            List<HeroProfile> profs = heroes.Select(h => GetProfile(h)).ToList();
+            List<List<int>> validPrefsList = new List<List<int>>(n);
+            for (int i = 0; i < n; i++)
+            {
+                if (heroes[i] == null)
+                {
+                    validPrefsList.Add(new List<int>());
+                    continue;
+                }
+                HeroProfile p = GetProfile(heroes[i]);
+                validPrefsList.Add(p.pos != null ? p.pos.Where(x => x >= 1 && x <= 5).ToList() : new List<int>());
+            }
 
             for (int i = 0; i < n; i++)
             {
+                if (heroes[i] == null) continue;
                 int ov;
                 if (roleOverrides != null && roleOverrides.TryGetValue(heroes[i].id, out ov) && ov >= 1 && ov <= 5)
                 {
@@ -789,13 +1166,13 @@ namespace KiruyhaDraft
             }
 
             List<int> order = Enumerable.Range(0, n)
-                .Where(i => assign[i] == 0)
-                .OrderBy(i => profs[i].pos.Count)
+                .Where(i => heroes[i] != null && assign[i] == 0)
+                .OrderBy(i => validPrefsList[i].Count)
                 .ToList();
 
             foreach (int idx in order)
             {
-                List<int> prefs = profs[idx].pos;
+                List<int> prefs = validPrefsList[idx];
                 int free = prefs.FirstOrDefault(p => !info.Covered.Contains(p));
                 if (free >= 1 && free <= 5)
                 {
@@ -835,8 +1212,10 @@ namespace KiruyhaDraft
 
         public TeamAnalysis AnalyzeTeam(List<HeroData> heroes, List<HeroData> enemies, Dictionary<int, int> roleOverrides)
         {
+            List<HeroData> cleanHeroes = DedupHeroes(heroes);
+            List<HeroData> cleanEnemies = DedupHeroes(enemies);
             TeamAnalysis ta = new TeamAnalysis();
-            int n = heroes.Count;
+            int n = cleanHeroes.Count;
             ta.Count = n;
             foreach (AxisDef ax in Axes)
             {
@@ -853,7 +1232,7 @@ namespace KiruyhaDraft
             foreach (AxisDef ax in Axes) sums[ax.key] = 0;
             double wrSum = 0;
 
-            foreach (HeroData h in heroes)
+            foreach (HeroData h in cleanHeroes)
             {
                 HeroProfile p = GetProfile(h);
                 for (int i = 0; i < Axes.Count && i < p.s.Count; i++) sums[Axes[i].key] += p.s[i];
@@ -868,56 +1247,65 @@ namespace KiruyhaDraft
                 ta.Axes[ax.key] = Math.Round(Math.Min(100.0, (avg / 9.2) * 100.0));
             }
 
-            double earlyVal = ta.AxesRaw["early"];
-            double midVal = ta.AxesRaw["early"] * 0.35 + ta.AxesRaw["tf"] * 0.35 + ta.AxesRaw["push"] * 0.15 + ta.AxesRaw["ctrl"] * 0.15;
-            double lateVal = ta.AxesRaw["late"] * 0.68 + ta.AxesRaw["phys"] * 0.16 + ta.AxesRaw["surv"] * 0.16;
+            double earlyVal = GetAxis(ta, "early");
+            double midVal = GetAxis(ta, "early") * 0.35 + GetAxis(ta, "tf") * 0.35 + GetAxis(ta, "push") * 0.15 + GetAxis(ta, "ctrl") * 0.15;
+            double lateVal = GetAxis(ta, "late") * 0.68 + GetAxis(ta, "phys") * 0.16 + GetAxis(ta, "surv") * 0.16;
             ta.EarlyTiming = Math.Round(Math.Min(98, Math.Max(15, (earlyVal / 9.2) * 100)));
             ta.MidTiming = Math.Round(Math.Min(98, Math.Max(15, (midVal / 9.2) * 100)));
             ta.LateTiming = Math.Round(Math.Min(98, Math.Max(15, (lateVal / 9.2) * 100)));
 
             // Internal synergies
             HashSet<string> seenPair = new HashSet<string>();
-            for (int i = 0; i < heroes.Count; i++)
+            for (int i = 0; i < cleanHeroes.Count; i++)
             {
                 List<SynergyEntry> list;
-                if (!synergyMap.TryGetValue(heroes[i].name, out list)) continue;
+                if (!synergyMap.TryGetValue(cleanHeroes[i].name, out list)) continue;
                 foreach (SynergyEntry s in list)
                 {
-                    int j = heroes.FindIndex(h => h.name == s.b);
+                    int j = cleanHeroes.FindIndex(h => h.name == s.b);
                     if (j > i)
                     {
-                        string pk = string.CompareOrdinal(heroes[i].name, heroes[j].name) < 0
-                            ? (heroes[i].name + "|" + heroes[j].name)
-                            : (heroes[j].name + "|" + heroes[i].name);
+                        string pk = string.CompareOrdinal(cleanHeroes[i].name, cleanHeroes[j].name) < 0
+                            ? (cleanHeroes[i].name + "|" + cleanHeroes[j].name)
+                            : (cleanHeroes[j].name + "|" + cleanHeroes[i].name);
                         if (seenPair.Add(pk))
                         {
-                            ta.Synergies.Add(new SynergyEntry { a = heroes[i].name, b = heroes[j].name, w = s.w, reason = s.reason });
+                            ta.Synergies.Add(new SynergyEntry { a = cleanHeroes[i].name, b = cleanHeroes[j].name, w = s.w, reason = s.reason });
                         }
                     }
                 }
             }
             ta.Synergies = ta.Synergies.OrderByDescending(x => x.w).ToList();
 
-            ta.PosInfo = AssignPositions(heroes, roleOverrides);
+            ta.PosInfo = AssignPositions(cleanHeroes, roleOverrides);
             ta.AvgWr = Math.Round((wrSum / n) * 10.0) / 10.0;
 
             Func<int, string> topNames = axisIdx =>
-                string.Join(", ", heroes.OrderByDescending(h => GetProfile(h).s[axisIdx]).Take(2).Select(h => h.name).ToArray());
+                string.Join(", ", cleanHeroes.OrderByDescending(h => GetAxisScore(GetProfile(h), axisIdx)).Take(2).Select(h => h.name).ToArray());
+
+            double axCtrl = GetAxis(ta, "ctrl");
+            double axTf = GetAxis(ta, "tf");
+            double axPush = GetAxis(ta, "push");
+            double axEarly = GetAxis(ta, "early");
+            double axLate = GetAxis(ta, "late");
+            double axPhys = GetAxis(ta, "phys");
+            double axMagic = GetAxis(ta, "magic");
+            double axSurv = GetAxis(ta, "surv");
 
             // Strengths
-            if (n >= 2 && ta.AxesRaw["ctrl"] >= 6.4)
-                ta.Strengths.Add(new InsightItem { Title = "Сильный контроль", Detail = "Надежная фиксация целей и цепочка дизейблов (" + topNames(0) + ").", Level = ta.AxesRaw["ctrl"] >= 7.3 ? "high" : "mid" });
-            if (n >= 2 && ta.AxesRaw["tf"] >= 6.8)
-                ta.Strengths.Add(new InsightItem { Title = "Мощный тимфайт", Detail = "Опасные командные ультимейты и драка 5x5 (" + topNames(1) + ").", Level = ta.AxesRaw["tf"] >= 7.8 ? "high" : "mid" });
-            if (n >= 2 && ta.AxesRaw["push"] >= 6.6)
-                ta.Strengths.Add(new InsightItem { Title = "Быстрый пуш строений", Detail = "Высокое давление на вышки после выигранных драк (" + topNames(2) + ").", Level = ta.AxesRaw["push"] >= 7.5 ? "high" : "mid" });
-            if (n >= 2 && ta.AxesRaw["early"] >= 7.2)
+            if (n >= 2 && axCtrl >= 6.4)
+                ta.Strengths.Add(new InsightItem { Title = "Сильный контроль", Detail = "Надежная фиксация целей и цепочка дизейблов (" + topNames(0) + ").", Level = axCtrl >= 7.3 ? "high" : "mid" });
+            if (n >= 2 && axTf >= 6.8)
+                ta.Strengths.Add(new InsightItem { Title = "Мощный тимфайт", Detail = "Опасные командные ультимейты и драка 5x5 (" + topNames(1) + ").", Level = axTf >= 7.8 ? "high" : "mid" });
+            if (n >= 2 && axPush >= 6.6)
+                ta.Strengths.Add(new InsightItem { Title = "Быстрый пуш строений", Detail = "Высокое давление на вышки после выигранных драк (" + topNames(2) + ").", Level = axPush >= 7.5 ? "high" : "mid" });
+            if (n >= 2 && axEarly >= 7.2)
                 ta.Strengths.Add(new InsightItem { Title = "Сильная ранняя игра и линии", Detail = "Комфортный темп на первых 15 минутах (" + topNames(3) + ").", Level = "high" });
-            if (n >= 2 && ta.AxesRaw["late"] >= 7.3)
+            if (n >= 2 && axLate >= 7.3)
                 ta.Strengths.Add(new InsightItem { Title = "Высокий потенциал в лейте", Detail = "Драфт уверенно масштабируется к 35+ минуте (" + topNames(4) + ").", Level = "high" });
-            if (n >= 2 && ta.AxesRaw["surv"] >= 7.0)
+            if (n >= 2 && axSurv >= 7.0)
                 ta.Strengths.Add(new InsightItem { Title = "Хорошая выживаемость и сейв", Detail = "Сложно быстро сфокусить и забрать ключевых героев (" + topNames(7) + ").", Level = "mid" });
-            if (n >= 3 && Math.Abs(ta.AxesRaw["phys"] - ta.AxesRaw["magic"]) <= 1.8 && ta.AxesRaw["phys"] >= 5.2 && ta.AxesRaw["magic"] >= 5.2)
+            if (n >= 3 && Math.Abs(axPhys - axMagic) <= 1.8 && axPhys >= 5.2 && axMagic >= 5.2)
                 ta.Strengths.Add(new InsightItem { Title = "Сбалансированный урон", Detail = "Сочетание физ. и маг. урона усложняет врагу сборку защитных предметов.", Level = "mid" });
             if (TagCount(ta, "bkb_pierce") >= 2)
                 ta.Strengths.Add(new InsightItem { Title = "Контроль сквозь BKB", Detail = "Способности игнорируют невосприимчивость к магии (" + string.Join(", ", TagNames(ta, "bkb_pierce").Take(3).ToArray()) + ").", Level = "high" });
@@ -929,59 +1317,59 @@ namespace KiruyhaDraft
                 ta.Strengths.Add(new InsightItem { Title = "Сильные сейвы", Detail = "Можно вытаскивать коров из фокуса (" + string.Join(", ", TagNames(ta, "save").Take(3).ToArray()) + ").", Level = "mid" });
 
             // Weaknesses
-            if (n >= 2 && ta.AxesRaw["ctrl"] <= 4.6)
+            if (n >= 2 && axCtrl <= 4.6)
                 ta.Weaknesses.Add(new InsightItem { Title = "Недостаток контроля", Detail = "Мало станов и фиксации — мобильные герои соперника будут играть свободно.", Level = "high" });
-            if (n >= 3 && ta.AxesRaw["push"] <= 4.5)
+            if (n >= 3 && axPush <= 4.5)
                 ta.Weaknesses.Add(new InsightItem { Title = "Слабый пуш", Detail = "Сложно быстро ломать вышки и заканчивать игру после выигранного замеса.", Level = "mid" });
-            if (n >= 3 && ta.AxesRaw["early"] <= 5.4)
-                ta.Weaknesses.Add(new InsightItem { Title = "Уязвимая ранняя игра", Detail = "Риск проиграть линии и потерять карту до выхода коров в предметы.", Level = ta.AxesRaw["early"] <= 4.7 ? "high" : "mid" });
-            if (n >= 3 && ta.AxesRaw["late"] <= 5.4)
-                ta.Weaknesses.Add(new InsightItem { Title = "Слабый лейтгейм", Detail = "Драфт должен выигрывать до 35 минуты, иначе соперник перескейлит.", Level = ta.AxesRaw["late"] <= 4.7 ? "high" : "mid" });
-            if (n >= 3 && TagCount(ta, "tank") == 0 && ta.AxesRaw["surv"] <= 5.2)
+            if (n >= 3 && axEarly <= 5.4)
+                ta.Weaknesses.Add(new InsightItem { Title = "Уязвимая ранняя игра", Detail = "Риск проиграть линии и потерять карту до выхода коров в предметы.", Level = axEarly <= 4.7 ? "high" : "mid" });
+            if (n >= 3 && axLate <= 5.4)
+                ta.Weaknesses.Add(new InsightItem { Title = "Слабый лейтгейм", Detail = "Драфт должен выигрывать до 35 минуты, иначе соперник перескейлит.", Level = axLate <= 4.7 ? "high" : "mid" });
+            if (n >= 3 && TagCount(ta, "tank") == 0 && axSurv <= 5.2)
                 ta.Weaknesses.Add(new InsightItem { Title = "Нет плотного фронтлайна", Detail = "Команда хрупкая — сложно принимать инициацию и стоять впереди.", Level = "high" });
-            if (n >= 3 && ta.AxesRaw["phys"] - ta.AxesRaw["magic"] >= 2.8)
+            if (n >= 3 && axPhys - axMagic >= 2.8)
                 ta.Weaknesses.Add(new InsightItem { Title = "Перекос в физический урон", Detail = "Враги легко закроют урон через броню, Crimson Guard, Halberd и Ghost.", Level = "mid" });
-            if (n >= 3 && ta.AxesRaw["magic"] - ta.AxesRaw["phys"] >= 2.8)
+            if (n >= 3 && axMagic - axPhys >= 2.8)
                 ta.Weaknesses.Add(new InsightItem { Title = "Перекос в магический урон", Detail = "Драфт сильно просядет против BKB, Pipe of Insight и Eternal Shroud.", Level = "high" });
             if (n >= 3 && TagCount(ta, "initiation") == 0 && TagCount(ta, "aoe_control") == 0)
                 ta.Weaknesses.Add(new InsightItem { Title = "Нет явной инициации", Detail = "Трудно первым навязывать выгодные драки и открывать карту.", Level = "mid" });
-            if (n >= 3 && TagCount(ta, "save") == 0 && TagCount(ta, "heal") == 0 && ta.AxesRaw["surv"] < 6)
+            if (n >= 3 && TagCount(ta, "save") == 0 && TagCount(ta, "heal") == 0 && axSurv < 6)
                 ta.Weaknesses.Add(new InsightItem { Title = "Мало сейвов и лечения", Detail = "При неудачном заходе сложно спасти фокус-цель от берста.", Level = "low" });
             if (n >= 4 && ta.PosInfo.Missing.Count >= 2)
                 ta.Weaknesses.Add(new InsightItem { Title = "Конфликт позиций", Detail = "Не закрыты роли: " + string.Join(", ", ta.PosInfo.Missing.Select(p => GetPosLabel(p)).ToArray()) + ".", Level = "mid" });
 
-            if (enemies != null && enemies.Count > 0)
+            if (cleanEnemies.Count > 0)
             {
-                List<HeroData> eIllus = enemies.Where(e => HasAnyTag(e, "illusions", "summons")).ToList();
+                List<HeroData> eIllus = cleanEnemies.Where(e => HasAnyTag(e, "illusions", "summons")).ToList();
                 if (eIllus.Count > 0 && TagCount(ta, "anti_illusion") == 0 && TagCount(ta, "waveclear") <= 1)
                     ta.Weaknesses.Add(new InsightItem { Title = "Нечем чистить иллюзии и саммонов", Detail = "Против " + string.Join(", ", eIllus.Select(x => x.name).ToArray()) + " не хватает массового урона (Mjollnir / Shiva's).", Level = "high" });
 
-                List<HeroData> eHeal = enemies.Where(e => HasAnyTag(e, "high_regen")).ToList();
+                List<HeroData> eHeal = cleanEnemies.Where(e => HasAnyTag(e, "high_regen")).ToList();
                 if (eHeal.Count > 0 && TagCount(ta, "anti_heal") == 0)
                     ta.Weaknesses.Add(new InsightItem { Title = "Нет встроенного анти-хила", Detail = "Против " + string.Join(", ", eHeal.Select(x => x.name).ToArray()) + " потребуются Spirit Vessel / Skadi / Shiva's.", Level = eHeal.Count >= 2 ? "high" : "mid" });
 
-                List<HeroData> eInvis = enemies.Where(e => HasAnyTag(e, "invis")).ToList();
+                List<HeroData> eInvis = cleanEnemies.Where(e => HasAnyTag(e, "invis")).ToList();
                 if (eInvis.Count > 0 && TagCount(ta, "anti_invis") == 0)
                     ta.Weaknesses.Add(new InsightItem { Title = "Нет героев против невидимости", Detail = "Против " + string.Join(", ", eInvis.Select(x => x.name).ToArray()) + " понадобятся Dust и Sentry.", Level = eInvis.Count >= 2 ? "high" : "low" });
 
-                List<HeroData> ePassive = enemies.Where(e => HasAnyTag(e, "passive") && BreakTargets.Contains(e.name)).ToList();
+                List<HeroData> ePassive = cleanEnemies.Where(e => HasAnyTag(e, "passive") && BreakTargets.Contains(e.name)).ToList();
                 if (ePassive.Count > 0 && TagCount(ta, "break") == 0 && TagCount(ta, "anti_passive") == 0)
                     ta.Weaknesses.Add(new InsightItem { Title = "Нет встроенного Break", Detail = "Против пассивок (" + string.Join(", ", ePassive.Select(x => x.name).ToArray()) + ") стоит запланировать Silver Edge.", Level = "mid" });
 
-                List<HeroData> eMob = enemies.Where(e => { HeroProfile ep = GetProfile(e); return ep.t.Contains("mobility") && ep.t.Contains("escape"); }).ToList();
-                if (eMob.Count >= 2 && ta.AxesRaw["ctrl"] < 6.0 && TagCount(ta, "instant_stun") == 0)
+                List<HeroData> eMob = cleanEnemies.Where(e => { HeroProfile ep = GetProfile(e); return ep.t.Contains("mobility") && ep.t.Contains("escape"); }).ToList();
+                if (eMob.Count >= 2 && axCtrl < 6.0 && TagCount(ta, "instant_stun") == 0)
                     ta.Weaknesses.Add(new InsightItem { Title = "Сложно ловить мобильных героев", Detail = "Против " + string.Join(", ", eMob.Select(x => x.name).ToArray()) + " не хватает мгновенного контроля или сайленса.", Level = "high" });
             }
 
             double bal = 50.0;
             bal += ta.Synergies.Sum(s => s.w * 2.4);
-            bal += (ta.AxesRaw["ctrl"] - 5.2) * 2.2;
-            bal += (ta.AxesRaw["tf"] - 5.5) * 1.4;
-            bal += (ta.AxesRaw["push"] - 5.0) * 1.1;
-            bal += (ta.AxesRaw["surv"] - 5.5) * 1.2;
-            if (n >= 3 && Math.Abs(ta.AxesRaw["phys"] - ta.AxesRaw["magic"]) <= 2.0) bal += 3.5;
-            if (n >= 3 && Math.Abs(ta.AxesRaw["phys"] - ta.AxesRaw["magic"]) >= 3.2) bal -= 4.0;
-            if (n >= 3 && TagCount(ta, "tank") == 0 && ta.AxesRaw["surv"] < 5.0) bal -= 4.0;
+            bal += (axCtrl - 5.2) * 2.2;
+            bal += (axTf - 5.5) * 1.4;
+            bal += (axPush - 5.0) * 1.1;
+            bal += (axSurv - 5.5) * 1.2;
+            if (n >= 3 && Math.Abs(axPhys - axMagic) <= 2.0) bal += 3.5;
+            if (n >= 3 && Math.Abs(axPhys - axMagic) >= 3.2) bal -= 4.0;
+            if (n >= 3 && TagCount(ta, "tank") == 0 && axSurv < 5.0) bal -= 4.0;
             if (n >= 4 && ta.PosInfo.Missing.Count >= 2) bal -= ta.PosInfo.Missing.Count * 2.0;
             ta.BalanceScore = Math.Round(Math.Max(15, Math.Min(95, bal)) * 10.0) / 10.0;
 
@@ -990,31 +1378,33 @@ namespace KiruyhaDraft
 
         public MatchupAnalysis AnalyzeMatchup(List<HeroData> radiant, List<HeroData> dire, Dictionary<int, int> radRoles, Dictionary<int, int> direRoles)
         {
+            List<HeroData> radList = DedupHeroes(radiant);
+            List<HeroData> direList = DedupHeroes(dire);
             MatchupAnalysis res = new MatchupAnalysis();
-            res.Radiant = AnalyzeTeam(radiant, dire, radRoles);
-            res.Dire = AnalyzeTeam(dire, radiant, direRoles);
+            res.Radiant = AnalyzeTeam(radList, direList, radRoles);
+            res.Dire = AnalyzeTeam(direList, radList, direRoles);
 
             double curatedDelta = 0;
-            foreach (HeroData r in radiant)
+            foreach (HeroData r in radList)
             {
                 List<CounterEntry> list;
                 if (!countersMap.TryGetValue(r.name, out list)) continue;
                 foreach (CounterEntry c in list)
                 {
-                    if (dire.Any(d => d.name == c.to))
+                    if (direList.Any(d => d.name == c.to))
                     {
                         res.RadCounters.Add(c);
                         curatedDelta += c.w * 1.35;
                     }
                 }
             }
-            foreach (HeroData d in dire)
+            foreach (HeroData d in direList)
             {
                 List<CounterEntry> list;
                 if (!countersMap.TryGetValue(d.name, out list)) continue;
                 foreach (CounterEntry c in list)
                 {
-                    if (radiant.Any(r => r.name == c.to))
+                    if (radList.Any(r => r.name == c.to))
                     {
                         res.DireCounters.Add(c);
                         curatedDelta -= c.w * 1.35;
@@ -1026,9 +1416,9 @@ namespace KiruyhaDraft
 
             double liveDelta = 0;
             int livePairs = 0;
-            foreach (HeroData r in radiant)
+            foreach (HeroData r in radList)
             {
-                foreach (HeroData d in dire)
+                foreach (HeroData d in direList)
                 {
                     double? adv = GetOpenDotaAdvantage(r, d);
                     if (adv.HasValue) { liveDelta += adv.Value; livePairs++; }
@@ -1036,9 +1426,10 @@ namespace KiruyhaDraft
             }
             double avgLive = livePairs > 0 ? liveDelta / Math.Max(1.0, Math.Sqrt(livePairs)) : 0;
 
-            double balanceDelta = (res.Radiant.BalanceScore - res.Dire.BalanceScore) * 0.25;
-            double wrDelta = (radiant.Count > 0 && dire.Count > 0) ? (res.Radiant.AvgWr - res.Dire.AvgWr) * 0.9 : 0;
-            double timingDelta = (radiant.Count > 0 && dire.Count > 0)
+            bool bothSides = radList.Count > 0 && direList.Count > 0;
+            double balanceDelta = bothSides ? (res.Radiant.BalanceScore - res.Dire.BalanceScore) * 0.25 : 0;
+            double wrDelta = bothSides ? (res.Radiant.AvgWr - res.Dire.AvgWr) * 0.9 : 0;
+            double timingDelta = bothSides
                 ? ((res.Radiant.EarlyTiming - res.Dire.EarlyTiming) * 0.3 +
                    (res.Radiant.MidTiming - res.Dire.MidTiming) * 0.35 +
                    (res.Radiant.LateTiming - res.Dire.LateTiming) * 0.35) * 0.08
@@ -1049,12 +1440,12 @@ namespace KiruyhaDraft
             res.DireWinProb = Math.Round((100.0 - res.RadWinProb) * 10.0) / 10.0;
             res.Edge = Math.Round((res.RadWinProb - 50.0) * 10.0) / 10.0;
 
-            if (radiant.Count == 0 && dire.Count == 0)
+            if (radList.Count == 0 && direList.Count == 0)
             {
                 res.VerdictTitle = "Добавьте героев для анализа";
                 res.VerdictNote = "Выберите героев или нажмите горячую клавишу сканирования в Dota 2.";
             }
-            else if (radiant.Count == 0 || dire.Count == 0)
+            else if (!bothSides)
             {
                 res.VerdictTitle = "Неполный драфт";
                 res.VerdictNote = "Добавьте героев в обе команды для сравнения драфтов.";
@@ -1093,18 +1484,18 @@ namespace KiruyhaDraft
         private List<string> BuildPlan(TeamAnalysis own, TeamAnalysis opp, List<CounterEntry> ownCounters, string oppName)
         {
             List<string> pts = new List<string>();
-            if (own.Count == 0 || opp.Count == 0) return pts;
+            if (own == null || opp == null || own.Count == 0 || opp.Count == 0) return pts;
             if (own.EarlyTiming - opp.EarlyTiming >= 10)
                 pts.Add("Реализуйте сильные линии и ранний темп: забирайте вышки и Рошана до 25 минуты.");
             else if (own.LateTiming - opp.LateTiming >= 10)
                 pts.Add("Играйте аккуратно в ранней игре — после 35 минуты ваш драфт заметно сильнее.");
             else if (own.MidTiming - opp.MidTiming >= 8)
                 pts.Add("Ваш главный пик — мидгейм (20–35 мин). Группируйтесь под ключевые ультимейты.");
-            if (ownCounters.Count > 0)
+            if (ownCounters != null && ownCounters.Count > 0)
                 pts.Add("Используйте ключевую связку: " + ownCounters[0].from + " против " + ownCounters[0].to + ".");
-            if (opp.AxesRaw["tf"] >= 7.5 && own.AxesRaw["push"] >= 6.8)
+            if (GetAxis(opp, "tf") >= 7.5 && GetAxis(own, "push") >= 6.8)
                 pts.Add("Избегайте лобовых драк 5x5 против " + oppName + " — растягивайте карту сплит-пушем.");
-            else if (own.AxesRaw["tf"] >= 7.5)
+            else if (GetAxis(own, "tf") >= 7.5)
                 pts.Add("Навязывайте командные драки за объекты (Рошан, вышки) под AoE-ультимейты.");
             if (own.Weaknesses.Count > 0)
                 pts.Add("Главный риск: " + own.Weaknesses[0].Title.ToLowerInvariant() + ".");
@@ -1118,31 +1509,38 @@ namespace KiruyhaDraft
 
         public RecommendationSet RecommendHeroes(List<HeroData> allyTeam, List<HeroData> enemyTeam, int roleFilter, Dictionary<int, int> allyRoles, bool isLastPick, int limit, HashSet<int> poolFilter)
         {
-            HashSet<int> taken = new HashSet<int>();
-            foreach (HeroData h in allyTeam) taken.Add(h.id);
-            foreach (HeroData h in enemyTeam) taken.Add(h.id);
+            RecommendationSet set = new RecommendationSet();
+            if (limit <= 0) return set;
 
-            TeamAnalysis aa = AnalyzeTeam(allyTeam, enemyTeam, allyRoles);
+            List<HeroData> allies = DedupHeroes(allyTeam);
+            List<HeroData> enemies = DedupHeroes(enemyTeam);
+
+            HashSet<int> taken = new HashSet<int>();
+            foreach (HeroData h in allies) taken.Add(h.id);
+            foreach (HeroData h in enemies) taken.Add(h.id);
+
+            TeamAnalysis aa = AnalyzeTeam(allies, enemies, allyRoles);
             HashSet<int> missingPos = new HashSet<int>(aa.PosInfo.Missing);
 
-            bool needsCtrl = allyTeam.Count >= 1 && aa.AxesRaw["ctrl"] < 5.5;
-            bool needsPush = allyTeam.Count >= 2 && aa.AxesRaw["push"] < 5.2;
-            bool needsTank = allyTeam.Count >= 2 && TagCount(aa, "tank") == 0 && aa.AxesRaw["surv"] < 5.8;
-            bool needsPhys = allyTeam.Count >= 2 && aa.AxesRaw["magic"] - aa.AxesRaw["phys"] >= 2.2;
-            bool needsMagic = allyTeam.Count >= 2 && aa.AxesRaw["phys"] - aa.AxesRaw["magic"] >= 2.2;
+            bool needsCtrl = allies.Count >= 1 && GetAxis(aa, "ctrl") < 5.5;
+            bool needsPush = allies.Count >= 2 && GetAxis(aa, "push") < 5.2;
+            bool needsTank = allies.Count >= 2 && TagCount(aa, "tank") == 0 && GetAxis(aa, "surv") < 5.8;
+            bool needsPhys = allies.Count >= 2 && GetAxis(aa, "magic") - GetAxis(aa, "phys") >= 2.2;
+            bool needsMagic = allies.Count >= 2 && GetAxis(aa, "phys") - GetAxis(aa, "magic") >= 2.2;
 
-            bool eIllus = enemyTeam.Any(e => HasAnyTag(e, "illusions", "summons"));
-            bool eHeal = enemyTeam.Any(e => HasAnyTag(e, "high_regen"));
-            bool eInvis = enemyTeam.Any(e => HasAnyTag(e, "invis"));
-            bool eBreak = enemyTeam.Any(e => BreakTargets.Contains(e.name));
-            bool eMob = enemyTeam.Count(e => { HeroProfile ep = GetProfile(e); return ep.t.Contains("mobility") && ep.t.Contains("escape"); }) >= 2;
-            bool eBackline = enemyTeam.Any(e => BacklineTargets.Contains(e.name));
+            bool eIllus = enemies.Any(e => HasAnyTag(e, "illusions", "summons"));
+            bool eHeal = enemies.Any(e => HasAnyTag(e, "high_regen"));
+            bool eInvis = enemies.Any(e => HasAnyTag(e, "invis"));
+            bool eBreak = enemies.Any(e => BreakTargets.Contains(e.name));
+            bool eMob = enemies.Count(e => { HeroProfile ep = GetProfile(e); return ep.t.Contains("mobility") && ep.t.Contains("escape"); }) >= 2;
+            bool eBackline = enemies.Any(e => BacklineTargets.Contains(e.name));
 
             List<HeroRecommendation> list = new List<HeroRecommendation>();
             foreach (HeroData hero in Heroes)
             {
+                if (hero == null || string.IsNullOrEmpty(hero.name)) continue;
                 if (taken.Contains(hero.id)) continue;
-                if (poolFilter != null && poolFilter.Count > 0 && !poolFilter.Contains(hero.id)) continue;
+                if (poolFilter != null && !poolFilter.Contains(hero.id)) continue;
                 HeroProfile prof = GetProfile(hero);
                 if (roleFilter >= 1 && roleFilter <= 5 && !prof.pos.Contains(roleFilter)) continue;
 
@@ -1155,7 +1553,7 @@ namespace KiruyhaDraft
                 {
                     foreach (CounterEntry c in cList)
                     {
-                        if (enemyTeam.Any(e => e.name == c.to))
+                        if (enemies.Any(e => e.name == c.to))
                         {
                             score += c.w * 4.2;
                             good.Add(new ReasonEntry { Type = "counter", Text = "Контрит " + c.to + ": " + c.reason });
@@ -1168,7 +1566,7 @@ namespace KiruyhaDraft
                 {
                     foreach (CounterEntry cb in cbList)
                     {
-                        if (enemyTeam.Any(e => e.name == cb.from))
+                        if (enemies.Any(e => e.name == cb.from))
                         {
                             score -= cb.w * 4.6;
                             bad.Add(new ReasonEntry { Type = "countered", Text = "Контрится " + cb.from + ": " + cb.reason });
@@ -1179,7 +1577,7 @@ namespace KiruyhaDraft
                 // OpenDota 1v1 matchup stats (used in score ONLY, no text lines!)
                 double odSum = 0;
                 int odCount = 0;
-                foreach (HeroData e in enemyTeam)
+                foreach (HeroData e in enemies)
                 {
                     double? adv = GetOpenDotaAdvantage(hero, e);
                     if (adv.HasValue) { odSum += adv.Value; odCount++; }
@@ -1191,7 +1589,7 @@ namespace KiruyhaDraft
                 {
                     foreach (SynergyEntry s in sList)
                     {
-                        if (allyTeam.Any(a => a.name == s.b))
+                        if (allies.Any(a => a.name == s.b))
                         {
                             score += s.w * 2.8;
                             good.Add(new ReasonEntry { Type = "synergy", Text = "Связка с " + s.b + ": " + s.reason });
@@ -1199,7 +1597,7 @@ namespace KiruyhaDraft
                     }
                 }
 
-                if (allyTeam.Count > 0 && allyTeam.Count < 5)
+                if (allies.Count > 0 && allies.Count < 5)
                 {
                     bool fills = prof.pos.Any(p => missingPos.Contains(p));
                     if (fills) score += 2.2;
@@ -1218,11 +1616,11 @@ namespace KiruyhaDraft
                     else if (posIdx >= 2) score -= isLastPick ? 1.4 : 0.4;
                 }
 
-                if (needsCtrl && prof.s[0] >= 7) { score += 2.6; good.Add(new ReasonEntry { Type = "gap", Text = "Закрывает нехватку контроля в драфте" }); }
-                if (needsPush && prof.s[2] >= 7) { score += 2.0; good.Add(new ReasonEntry { Type = "gap", Text = "Добавляет необходимый урон по строениям" }); }
+                if (needsCtrl && GetAxisScore(prof, 0) >= 7) { score += 2.6; good.Add(new ReasonEntry { Type = "gap", Text = "Закрывает нехватку контроля в драфте" }); }
+                if (needsPush && GetAxisScore(prof, 2) >= 7) { score += 2.0; good.Add(new ReasonEntry { Type = "gap", Text = "Добавляет необходимый урон по строениям" }); }
                 if (needsTank && prof.t.Contains("tank")) { score += 2.4; good.Add(new ReasonEntry { Type = "gap", Text = "Дает команде плотный фронтлайн" }); }
-                if (needsPhys && prof.s[5] >= 8) { score += 1.9; good.Add(new ReasonEntry { Type = "gap", Text = "Балансирует драфт физическим уроном" }); }
-                if (needsMagic && prof.s[6] >= 8) { score += 1.9; good.Add(new ReasonEntry { Type = "gap", Text = "Добавляет недостающий магический урон" }); }
+                if (needsPhys && GetAxisScore(prof, 5) >= 8) { score += 1.9; good.Add(new ReasonEntry { Type = "gap", Text = "Балансирует драфт физическим уроном" }); }
+                if (needsMagic && GetAxisScore(prof, 6) >= 8) { score += 1.9; good.Add(new ReasonEntry { Type = "gap", Text = "Добавляет недостающий магический урон" }); }
 
                 if (eIllus && prof.t.Contains("anti_illusion"))
                 {
@@ -1236,7 +1634,7 @@ namespace KiruyhaDraft
                 if (eMob && (prof.t.Contains("instant_stun") || prof.t.Contains("anti_mobility"))) score += 1.8;
                 if (eBackline && prof.t.Contains("anti_backline")) score += 2.0;
 
-                if (needsCtrl && prof.s[0] <= 2 && eMob)
+                if (needsCtrl && GetAxisScore(prof, 0) <= 2 && eMob)
                 {
                     score -= 2.2;
                     bad.Add(new ReasonEntry { Type = "gap", Text = "Не решает нехватку контроля против мобильных врагов" });
@@ -1261,7 +1659,6 @@ namespace KiruyhaDraft
                 });
             }
 
-            RecommendationSet set = new RecommendationSet();
             set.Good = list.OrderByDescending(x => x.Score).Take(limit).ToList();
             set.Bad = list.OrderBy(x => x.Score).Take(limit).ToList();
             return set;
@@ -1329,14 +1726,18 @@ namespace KiruyhaDraft
         public List<LaneMatchup> AnalyzeLanes(List<HeroData> radiant, List<HeroData> dire, PositionInfo radPos, PositionInfo direPos)
         {
             List<LaneMatchup> lanes = new List<LaneMatchup>();
-            if (radiant.Count == 0 || dire.Count == 0) return lanes;
+            if (radiant == null || dire == null || radPos == null || direPos == null ||
+                radPos.Assignment == null || direPos.Assignment == null ||
+                radiant.Count == 0 || dire.Count == 0)
+                return lanes;
 
             Func<List<HeroData>, PositionInfo, int[], List<HeroData>> pickRoles = (team, pInfo, roles) =>
             {
                 List<HeroData> res = new List<HeroData>();
                 for (int i = 0; i < team.Count && i < pInfo.Assignment.Count; i++)
                 {
-                    if (Array.IndexOf(roles, pInfo.Assignment[i]) >= 0) res.Add(team[i]);
+                    if (team[i] != null && !string.IsNullOrEmpty(team[i].name) && Array.IndexOf(roles, pInfo.Assignment[i]) >= 0)
+                        res.Add(team[i]);
                 }
                 return res;
             };
@@ -1349,8 +1750,10 @@ namespace KiruyhaDraft
 
         private LaneMatchup BuildLane(string name, string subtitle, List<HeroData> radH, List<HeroData> direH)
         {
-            LaneMatchup lm = new LaneMatchup { Name = name, Subtitle = subtitle, RadHeroes = radH, DireHeroes = direH };
-            if (radH.Count == 0 || direH.Count == 0)
+            List<HeroData> radClean = DedupHeroes(radH);
+            List<HeroData> direClean = DedupHeroes(direH);
+            LaneMatchup lm = new LaneMatchup { Name = name, Subtitle = subtitle, RadHeroes = radClean, DireHeroes = direClean };
+            if (radClean.Count == 0 || direClean.Count == 0)
             {
                 lm.Edge = 0;
                 lm.Verdict = "Не хватает героев";
@@ -1358,46 +1761,46 @@ namespace KiruyhaDraft
                 return lm;
             }
 
-            double rEarly = radH.Average(h => GetProfile(h).s[3]);
-            double dEarly = direH.Average(h => GetProfile(h).s[3]);
+            double rEarly = radClean.Average(h => GetAxisScore(GetProfile(h), 3));
+            double dEarly = direClean.Average(h => GetAxisScore(GetProfile(h), 3));
             double edge = (rEarly - dEarly) * 1.6;
 
             // Bonus for ranged vs melee harassment in lane
-            int rRanged = radH.Count(h => h.attackType == "Ranged");
-            int dRanged = direH.Count(h => h.attackType == "Ranged");
+            int rRanged = radClean.Count(h => h.attackType == "Ranged");
+            int dRanged = direClean.Count(h => h.attackType == "Ranged");
             edge += (rRanged - dRanged) * 0.65;
 
             // Curated counters & OpenDota 1v1 between laners
             string bestRadNote = null, bestDireNote = null;
             double bestRadW = 0, bestDireW = 0;
-            foreach (HeroData r in radH)
+            foreach (HeroData r in radClean)
             {
                 List<CounterEntry> cl;
                 if (countersMap.TryGetValue(r.name, out cl))
                 {
                     foreach (CounterEntry c in cl)
                     {
-                        if (direH.Any(d => d.name == c.to))
+                        if (direClean.Any(d => d.name == c.to))
                         {
                             edge += c.w * 1.4;
                             if (c.w > bestRadW) { bestRadW = c.w; bestRadNote = r.name + " давит " + c.to; }
                         }
                     }
                 }
-                foreach (HeroData d in direH)
+                foreach (HeroData d in direClean)
                 {
                     double? adv = GetOpenDotaAdvantage(r, d);
                     if (adv.HasValue) edge += adv.Value * 0.45;
                 }
             }
-            foreach (HeroData d in direH)
+            foreach (HeroData d in direClean)
             {
                 List<CounterEntry> cl;
                 if (countersMap.TryGetValue(d.name, out cl))
                 {
                     foreach (CounterEntry c in cl)
                     {
-                        if (radH.Any(r => r.name == c.to))
+                        if (radClean.Any(r => r.name == c.to))
                         {
                             edge -= c.w * 1.4;
                             if (c.w > bestDireW) { bestDireW = c.w; bestDireNote = d.name + " давит " + c.to; }
@@ -1430,10 +1833,12 @@ namespace KiruyhaDraft
         public ItemAdvice GetItemAdvice(List<HeroData> enemyTeam)
         {
             ItemAdvice res = new ItemAdvice();
+            List<HeroData> enemies = DedupHeroes(enemyTeam);
+            if (enemies.Count == 0) return res;
             Dictionary<string, TeamItemEntry> agg = new Dictionary<string, TeamItemEntry>();
             Func<string, int> pw = p => p == "must" ? 3 : (p == "team" ? 2 : 1);
 
-            foreach (HeroData enemy in enemyTeam)
+            foreach (HeroData enemy in enemies)
             {
                 HeroProfile prof = GetProfile(enemy);
                 Dictionary<string, CounterItemEntry> recs = new Dictionary<string, CounterItemEntry>();

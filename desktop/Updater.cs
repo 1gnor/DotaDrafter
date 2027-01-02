@@ -90,25 +90,33 @@ namespace KiruyhaDraft
                     req.Accept = "application/vnd.github+json";
 
                     string body;
-                    using (WebResponse resp = req.GetResponse())
-                    using (Stream rs = resp.GetResponseStream())
-                    using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                    try
                     {
-                        body = sr.ReadToEnd();
+                        using (WebResponse resp = req.GetResponse())
+                        using (Stream rs = resp.GetResponseStream())
+                        using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                        {
+                            body = sr.ReadToEnd();
+                        }
+                    }
+                    catch (WebException wex)
+                    {
+                        if (wex.Response != null) { try { wex.Response.Close(); } catch { } }
+                        throw;
                     }
 
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
                     if (root == null || !root.ContainsKey("tag_name"))
                     {
-                        if (callback != null) callback(null, "Нет опубликованных релизов");
+                        if (callback != null) { try { callback(null, "Нет опубликованных релизов"); } catch { } }
                         return;
                     }
 
                     string tag = Convert.ToString(root["tag_name"]);
                     if (!IsNewerVersion(tag, currentVersion))
                     {
-                        if (callback != null) callback(null, "");
+                        if (callback != null) { try { callback(null, ""); } catch { } }
                         return;
                     }
 
@@ -141,13 +149,19 @@ namespace KiruyhaDraft
                     info.ReleasePageUrl = htmlUrl;
                     info.Notes = notes.Length > 500 ? notes.Substring(0, 500) + "..." : notes;
                     info.AssetSize = exeSize;
-                    if (callback != null) callback(info, "");
+                    if (callback != null) { try { callback(info, ""); } catch { } }
                 }
                 catch (Exception ex)
                 {
-                    if (callback != null) callback(null, ex.Message);
+                    if (callback != null) { try { callback(null, ex.Message); } catch { } }
                 }
             });
+        }
+
+        private static string EscapeBatchValue(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("%", "%%");
         }
 
         public static void DownloadAndApplyAsync(ReleaseInfo info, Action<string> onError, Action onReadyToExit)
@@ -160,11 +174,14 @@ namespace KiruyhaDraft
 
             ThreadPool.QueueUserWorkItem(delegate
             {
+                string tmpExe = null;
+                string batPath = null;
+                bool launched = false;
                 try
                 {
                     string currentExe = Process.GetCurrentProcess().MainModule.FileName;
-                    string tmpExe = Path.Combine(Path.GetTempPath(), "dotadrafter_update_" + Guid.NewGuid().ToString("N") + ".exe");
-                    string batPath = Path.Combine(Path.GetTempPath(), "dotadrafter_apply_" + Guid.NewGuid().ToString("N") + ".cmd");
+                    tmpExe = Path.Combine(Path.GetTempPath(), "dotadrafter_update_" + Guid.NewGuid().ToString("N") + ".exe");
+                    batPath = Path.Combine(Path.GetTempPath(), "dotadrafter_apply_" + Guid.NewGuid().ToString("N") + ".cmd");
 
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(info.DownloadUrl);
                     req.Proxy = null;
@@ -173,13 +190,21 @@ namespace KiruyhaDraft
                     req.AllowAutoRedirect = true;
                     req.UserAgent = "DotaDrafter-updater/1.0";
 
-                    using (WebResponse resp = req.GetResponse())
-                    using (Stream rs = resp.GetResponseStream())
-                    using (FileStream fs = File.Create(tmpExe))
+                    try
                     {
-                        byte[] buf = new byte[65536];
-                        int n;
-                        while ((n = rs.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+                        using (WebResponse resp = req.GetResponse())
+                        using (Stream rs = resp.GetResponseStream())
+                        using (FileStream fs = File.Create(tmpExe))
+                        {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = rs.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+                        }
+                    }
+                    catch (WebException wex)
+                    {
+                        if (wex.Response != null) { try { wex.Response.Close(); } catch { } }
+                        throw;
                     }
 
                     // Basic PE integrity check (MZ header & reasonable size)
@@ -187,41 +212,68 @@ namespace KiruyhaDraft
                     if (!fi.Exists || fi.Length < 300000)
                         throw new Exception("Скачанный файл повреждён или слишком мал.");
                     byte[] hdr = new byte[2];
-                    using (FileStream fs = File.OpenRead(tmpExe)) fs.Read(hdr, 0, 2);
-                    if (hdr[0] != (byte)'M' || hdr[1] != (byte)'Z')
+                    int readBytes;
+                    using (FileStream fs = File.OpenRead(tmpExe)) readBytes = fs.Read(hdr, 0, 2);
+                    if (readBytes < 2 || hdr[0] != (byte)'M' || hdr[1] != (byte)'Z')
                         throw new Exception("Скачанный файл не является корректным EXE.");
 
                     int pid = Process.GetCurrentProcess().Id;
+                    string escTmp = EscapeBatchValue(tmpExe);
+                    string escDst = EscapeBatchValue(currentExe);
+                    string errText = "Не удалось автоматически обновить DotaDrafter (возможно, нет прав записи в папку приложения). Скачанная версия сохранена: " + escTmp;
                     string cmd =
                         "@echo off\r\n" +
+                        "chcp 65001 >nul\r\n" +
                         "setlocal\r\n" +
+                        "set \"DD_TMP=" + escTmp + "\"\r\n" +
+                        "set \"DD_DST=" + escDst + "\"\r\n" +
+                        "set \"DD_ERR=" + errText + "\"\r\n" +
+                        "set /a tries=0\r\n" +
                         ":wait\r\n" +
+                        "if %tries% geq 30 goto do_copy\r\n" +
                         "tasklist /FI \"PID eq " + pid + "\" 2>nul | find \"" + pid + "\" >nul\r\n" +
                         "if not errorlevel 1 (\r\n" +
+                        "  set /a tries+=1\r\n" +
                         "  timeout /t 1 /nobreak >nul\r\n" +
                         "  goto wait\r\n" +
                         ")\r\n" +
-                        "copy /Y \"" + tmpExe + "\" \"" + currentExe + "\" >nul\r\n" +
-                        "if errorlevel 1 (\r\n" +
+                        ":do_copy\r\n" +
+                        "set /a copytries=0\r\n" +
+                        ":retry_copy\r\n" +
+                        "copy /Y \"%DD_TMP%\" \"%DD_DST%\" >nul 2>&1\r\n" +
+                        "if not errorlevel 1 goto copy_ok\r\n" +
+                        "set /a copytries+=1\r\n" +
+                        "if %copytries% lss 5 (\r\n" +
                         "  timeout /t 1 /nobreak >nul\r\n" +
-                        "  copy /Y \"" + tmpExe + "\" \"" + currentExe + "\" >nul\r\n" +
+                        "  goto retry_copy\r\n" +
                         ")\r\n" +
-                        "start \"\" \"" + currentExe + "\"\r\n" +
-                        "del /f /q \"" + tmpExe + "\" >nul 2>&1\r\n" +
+                        "start \"\" \"%DD_DST%\"\r\n" +
+                        "powershell -NoProfile -WindowStyle Hidden -Command \"Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:DD_ERR, 'DotaDrafter', 'OK', 'Warning')\" >nul 2>&1\r\n" +
+                        "del /f /q \"%~f0\" >nul 2>&1\r\n" +
+                        "exit /b 1\r\n" +
+                        ":copy_ok\r\n" +
+                        "start \"\" \"%DD_DST%\"\r\n" +
+                        "del /f /q \"%DD_TMP%\" >nul 2>&1\r\n" +
                         "del /f /q \"%~f0\" >nul 2>&1\r\n";
-                    File.WriteAllText(batPath, cmd, Encoding.Default);
+                    File.WriteAllText(batPath, cmd, new UTF8Encoding(false));
 
                     ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + batPath + "\"");
                     psi.CreateNoWindow = true;
                     psi.UseShellExecute = false;
                     psi.WindowStyle = ProcessWindowStyle.Hidden;
                     Process.Start(psi);
+                    launched = true;
 
-                    if (onReadyToExit != null) onReadyToExit();
+                    if (onReadyToExit != null) { try { onReadyToExit(); } catch { } }
                 }
                 catch (Exception ex)
                 {
-                    if (onError != null) onError(ex.Message);
+                    if (!launched)
+                    {
+                        if (!string.IsNullOrEmpty(tmpExe)) { try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { } }
+                        if (!string.IsNullOrEmpty(batPath)) { try { if (File.Exists(batPath)) File.Delete(batPath); } catch { } }
+                    }
+                    if (onError != null) { try { onError(ex.Message); } catch { } }
                 }
             });
         }

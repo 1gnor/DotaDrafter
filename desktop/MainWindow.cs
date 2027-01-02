@@ -52,12 +52,21 @@ namespace KiruyhaDraft
         public static SolidColorBrush Transparent = System.Windows.Media.Brushes.Transparent;
         public static System.Windows.Media.FontFamily Mono = new System.Windows.Media.FontFamily("Consolas");
         public static System.Windows.Media.FontFamily Sans = new System.Windows.Media.FontFamily("Segoe UI");
+        public static LinearGradientBrush HeroScrim = LG(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90);
+        public static LinearGradientBrush HeroSlotScrim = LG(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(240, 10, 12, 14), 90);
 
         public static SolidColorBrush B(string hex)
         {
             SolidColorBrush b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
             b.Freeze();
             return b;
+        }
+
+        public static LinearGradientBrush LG(System.Windows.Media.Color start, System.Windows.Media.Color end, double angle)
+        {
+            LinearGradientBrush g = new LinearGradientBrush(start, end, angle);
+            g.Freeze();
+            return g;
         }
 
         public static Style CreateDarkScrollBarStyle()
@@ -79,6 +88,42 @@ namespace KiruyhaDraft
                 "</Thumb></Track.Thumb>" +
                 "</Track></Grid></ControlTemplate></Setter.Value></Setter></Style>";
             return (Style)System.Windows.Markup.XamlReader.Parse(sbXaml);
+        }
+
+        public static Style CreateDarkToolTipStyle()
+        {
+            string ttXaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ToolTip'>" +
+                "<Setter Property='Background' Value='#1C2027'/>" +
+                "<Setter Property='Foreground' Value='#EBEDF0'/>" +
+                "<Setter Property='BorderBrush' Value='#29EBEEF2'/>" +
+                "<Setter Property='BorderThickness' Value='1'/>" +
+                "<Setter Property='FontFamily' Value='Segoe UI'/>" +
+                "<Setter Property='FontSize' Value='11.5'/>" +
+                "<Setter Property='Padding' Value='10,6'/>" +
+                "<Setter Property='HasDropShadow' Value='False'/>" +
+                "<Setter Property='SnapsToDevicePixels' Value='True'/>" +
+                "<Setter Property='UseLayoutRounding' Value='True'/>" +
+                "<Setter Property='Template'><Setter.Value>" +
+                "<ControlTemplate TargetType='ToolTip'>" +
+                "<Grid Margin='4'>" +
+                "<Border Background='{TemplateBinding Background}' " +
+                "BorderBrush='{TemplateBinding BorderBrush}' " +
+                "BorderThickness='{TemplateBinding BorderThickness}' " +
+                "CornerRadius='6'>" +
+                "<Border.Effect>" +
+                "<DropShadowEffect Color='#000000' BlurRadius='8' ShadowDepth='2' Opacity='0.45'/>" +
+                "</Border.Effect>" +
+                "</Border>" +
+                "<Border CornerRadius='6' Padding='{TemplateBinding Padding}'>" +
+                "<ContentPresenter TextElement.Foreground='{TemplateBinding Foreground}' " +
+                "TextElement.FontFamily='{TemplateBinding FontFamily}' " +
+                "TextElement.FontSize='{TemplateBinding FontSize}'/>" +
+                "</Border>" +
+                "</Grid>" +
+                "</ControlTemplate></Setter.Value></Setter></Style>";
+            return (Style)System.Windows.Markup.XamlReader.Parse(ttXaml);
         }
     }
 
@@ -133,6 +178,7 @@ namespace KiruyhaDraft
                         lock (lk) { mem[hdKey] = loaded; }
                         return loaded;
                     }
+                    try { File.Delete(diskHd); } catch { }
                 }
                 QueueDownload(hdKey, hero.img);
             }
@@ -177,6 +223,7 @@ namespace KiruyhaDraft
                     lock (lk) { mem[key] = loaded; }
                     return loaded;
                 }
+                try { File.Delete(disk); } catch { }
             }
             QueueDownload(key, item.img);
             return null;
@@ -200,6 +247,7 @@ namespace KiruyhaDraft
                     lock (lk) { mem[key] = loaded; }
                     return loaded;
                 }
+                try { File.Delete(disk); } catch { }
             }
             QueueDownload(key, url);
             return null;
@@ -261,8 +309,11 @@ namespace KiruyhaDraft
                             byte[] data = ms.ToArray();
                             if (data.Length > 200)
                             {
-                                try { File.WriteAllBytes(KeyToFile(job.Key), data); } catch { }
                                 loadedBmp = LoadFromBytes(data);
+                                if (loadedBmp != null)
+                                {
+                                    try { File.WriteAllBytes(KeyToFile(job.Key), data); } catch { }
+                                }
                             }
                         }
                     }
@@ -280,10 +331,18 @@ namespace KiruyhaDraft
                 {
                     string k = job.Key;
                     BitmapSource b = loadedBmp;
-                    dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                    try
                     {
-                        if (ImageLoaded != null) ImageLoaded(k, b);
-                    });
+                        if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+                        {
+                            dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                            {
+                                Action<string, BitmapSource> handler = ImageLoaded;
+                                if (handler != null) handler(k, b);
+                            });
+                        }
+                    }
+                    catch { }
                 }
             }
         }
@@ -389,6 +448,33 @@ namespace KiruyhaDraft
         private DraftEngine engine;
         private Action onCloseRequest;
         private Action onBoundsChanged;
+        private bool closing = false;
+
+        public static void ClampToVirtualScreen(ref double left, ref double top, double width, double height, out bool valid)
+        {
+            valid = false;
+            if (double.IsNaN(left) || double.IsInfinity(left) || double.IsNaN(top) || double.IsInfinity(top))
+                return;
+            double vLeft = SystemParameters.VirtualScreenLeft;
+            double vTop = SystemParameters.VirtualScreenTop;
+            double vW = SystemParameters.VirtualScreenWidth;
+            double vH = SystemParameters.VirtualScreenHeight;
+            if (double.IsNaN(vW) || double.IsInfinity(vW) || vW < 200) vW = SystemParameters.PrimaryScreenWidth;
+            if (double.IsNaN(vH) || double.IsInfinity(vH) || vH < 200) vH = SystemParameters.PrimaryScreenHeight;
+            if (double.IsNaN(vLeft) || double.IsInfinity(vLeft)) vLeft = 0;
+            if (double.IsNaN(vTop) || double.IsInfinity(vTop)) vTop = 0;
+
+            double w = (double.IsNaN(width) || double.IsInfinity(width) || width < 100) ? 680 : width;
+            double h = (double.IsNaN(height) || double.IsInfinity(height) || height < 40) ? 140 : height;
+
+            double maxLeft = vLeft + Math.Max(0, vW - Math.Min(w, vW));
+            double maxTop = vTop + Math.Max(0, vH - Math.Min(h, vH));
+            if (left < vLeft) left = vLeft;
+            if (left > maxLeft) left = maxLeft;
+            if (top < vTop) top = vTop;
+            if (top > maxTop) top = maxTop;
+            valid = true;
+        }
 
         public MiniOverlayWindow(DraftEngine eng, ImageCache ic, Action onClose, Action onMoved, double savedLeft, double savedTop, double savedWidth)
         {
@@ -398,7 +484,7 @@ namespace KiruyhaDraft
             onBoundsChanged = onMoved;
 
             Title = "DotaDrafter mini";
-            Width = (savedWidth >= 420 && savedWidth <= 1400) ? savedWidth : 680;
+            Width = (!double.IsNaN(savedWidth) && !double.IsInfinity(savedWidth) && savedWidth >= 420 && savedWidth <= 1400) ? savedWidth : 680;
             SizeToContent = SizeToContent.Height;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -407,16 +493,48 @@ namespace KiruyhaDraft
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
-            if (savedLeft >= -200 && savedTop >= -50)
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+            MainWindow.AttachFastDragHook(this);
+
+            bool hasSavedPos = !(savedLeft == -1 && savedTop == -1) &&
+                               !double.IsNaN(savedLeft) && !double.IsInfinity(savedLeft) &&
+                               !double.IsNaN(savedTop) && !double.IsInfinity(savedTop);
+            if (hasSavedPos)
             {
-                Left = savedLeft;
-                Top = savedTop;
+                double cl = savedLeft;
+                double ct = savedTop;
+                bool ok;
+                ClampToVirtualScreen(ref cl, ref ct, Width, 140, out ok);
+                if (ok)
+                {
+                    Left = cl;
+                    Top = ct;
+                }
+                else
+                {
+                    Left = SystemParameters.WorkArea.Left + Math.Max(20, (SystemParameters.WorkArea.Width - Width) / 2.0);
+                    Top = SystemParameters.WorkArea.Top + 76;
+                }
             }
             else
             {
-                Left = Math.Max(20, (SystemParameters.WorkArea.Width - Width) / 2.0);
-                Top = 76;
+                Left = SystemParameters.WorkArea.Left + Math.Max(20, (SystemParameters.WorkArea.Width - Width) / 2.0);
+                Top = SystemParameters.WorkArea.Top + 76;
             }
+
+            Loaded += delegate
+            {
+                double cl = Left;
+                double ct = Top;
+                bool ok;
+                ClampToVirtualScreen(ref cl, ref ct, ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : 140, out ok);
+                if (ok)
+                {
+                    if (Math.Abs(Left - cl) > 0.5) Left = cl;
+                    if (Math.Abs(Top - ct) > 0.5) Top = ct;
+                }
+            };
 
             Border outer = new Border
             {
@@ -428,10 +546,23 @@ namespace KiruyhaDraft
             };
             outer.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
+                if (closing) return;
                 if (e.ButtonState == MouseButtonState.Pressed)
                 {
+                    double prevL = Left;
+                    double prevT = Top;
                     try { DragMove(); } catch { }
-                    if (onBoundsChanged != null) onBoundsChanged();
+                    double cl = Left;
+                    double ct = Top;
+                    bool ok;
+                    ClampToVirtualScreen(ref cl, ref ct, ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : 140, out ok);
+                    if (ok)
+                    {
+                        if (Math.Abs(Left - cl) > 0.5) Left = cl;
+                        if (Math.Abs(Top - ct) > 0.5) Top = ct;
+                    }
+                    if ((Math.Abs(Left - prevL) > 0.5 || Math.Abs(Top - prevT) > 0.5) && onBoundsChanged != null)
+                        onBoundsChanged();
                 }
             };
 
@@ -464,6 +595,8 @@ namespace KiruyhaDraft
             closeBtn.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
+                if (closing) return;
+                closing = true;
                 if (onCloseRequest != null)
                     Dispatcher.BeginInvoke((Action)delegate { onCloseRequest(); });
             };
@@ -638,7 +771,7 @@ namespace KiruyhaDraft
                     {
                         VerticalAlignment = VerticalAlignment.Bottom,
                         Padding = new Thickness(1, 5, 1, 1),
-                        Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90)
+                        Background = Theme.HeroScrim
                     };
                     scrim.Child = new TextBlock { Text = h.name, FontSize = 7.5, Foreground = Theme.Text1, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
                     sg.Children.Add(scrim);
@@ -1037,6 +1170,33 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        // Suppresses redundant GDI background erases inside the client area while keeping
+        // the native Windows dark title bar (WM_NCPAINT / DWM frame) completely untouched.
+        public static void AttachFastDragHook(Window win)
+        {
+            const int WM_ERASEBKGND = 0x0014;
+
+            win.SourceInitialized += delegate
+            {
+                try
+                {
+                    IntPtr hwnd = new WindowInteropHelper(win).Handle;
+                    HwndSource src = HwndSource.FromHwnd(hwnd);
+                    if (src == null) return;
+                    src.AddHook(delegate(IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+                    {
+                        if (msg == WM_ERASEBKGND)
+                        {
+                            handled = true;
+                            return new IntPtr(1);
+                        }
+                        return IntPtr.Zero;
+                    });
+                }
+                catch { }
+            };
+        }
+
         public const string AppVersion = "1.3.1";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
@@ -1053,9 +1213,11 @@ namespace KiruyhaDraft
         private bool cmDemoActive = false;
         private GlobalHotkeyPoller hotkeyPoller;
         private DispatcherTimer scanTimer;
+        private DispatcherTimer uiTick;
         private DispatcherTimer toastTimer;
         private DateTime scanUntilUtc = DateTime.MinValue;
         private int scanBusy = 0;
+        private int scanGen = 0;
         private string lastScanSig = "";
         private string lastCmScanSig = "";
         private string lastBoundsLabel = "";
@@ -1064,13 +1226,20 @@ namespace KiruyhaDraft
         private MiniOverlayWindow overlayWin;
         private bool listeningHotkey = false;
         private NotifyIcon tray;
+        private bool ownsTrayIcon = false;
         private bool forceExit = false;
+        private bool isClosing = false;
+        private bool cleanedUp = false;
+        private Action matchupUpdatedHandler;
+        private Action hotkeyPressedHandler;
 
         // App state
         private List<int> radiantIds = new List<int>();
         private List<int> direIds = new List<int>();
         private Dictionary<int, int> radRoles = new Dictionary<int, int>();
         private Dictionary<int, int> direRoles = new Dictionary<int, int>();
+        private HashSet<int> manualRadRoles = new HashSet<int>();
+        private HashSet<int> manualDireRoles = new HashSet<int>();
         private HashSet<int> myPool = new HashSet<int>();
         private bool poolOnly = false;
         private string mySide = "radiant";
@@ -1078,6 +1247,7 @@ namespace KiruyhaDraft
         private double overlayTop = -1;
         private double overlayWidth = 680;
         private string settingsUpdatedAt = "";
+        private string lastSavedSettingsSig = "";
         private bool manualSideLock = false;
         private int radEmptyRole = 0;
         private int direEmptyRole = 0;
@@ -1127,6 +1297,7 @@ namespace KiruyhaDraft
         private ScrollViewer pageScroll;
         private ScrollViewer gridScroll;
         private string lastGridSig = "";
+        private bool gridRenderedOnce = false;
         private string lastRenderedTab = "";
         private Dictionary<string, System.Windows.Controls.Button> tabBtns = new Dictionary<string, System.Windows.Controls.Button>();
         private Dictionary<string, Border> tabUnderlines = new Dictionary<string, Border>();
@@ -1177,6 +1348,12 @@ namespace KiruyhaDraft
 
         private void ApplyLoadedImage(string key, BitmapSource bmp)
         {
+            if (isClosing || string.IsNullOrEmpty(key)) return;
+            if (key.StartsWith("discord_av_", StringComparison.Ordinal))
+            {
+                UpdateDiscordButtonUI();
+                return;
+            }
             List<System.Windows.Controls.Image> list;
             if (heroGridImgBindings.TryGetValue(key, out list))
             {
@@ -1186,6 +1363,27 @@ namespace KiruyhaDraft
             {
                 foreach (var im in list) im.Source = bmp;
             }
+        }
+
+        private static bool IsFinite(double v)
+        {
+            return !double.IsNaN(v) && !double.IsInfinity(v);
+        }
+
+        private static bool IsDescendantOf(DependencyObject src, DependencyObject target)
+        {
+            DependencyObject cur = src;
+            while (cur != null)
+            {
+                if (cur == target) return true;
+                try
+                {
+                    if (cur is Visual) cur = VisualTreeHelper.GetParent(cur);
+                    else cur = LogicalTreeHelper.GetParent(cur);
+                }
+                catch { return false; }
+            }
+            return false;
         }
 
         public MainWindow(string dir)
@@ -1198,10 +1396,21 @@ namespace KiruyhaDraft
             cal = CalibrationConfig.Load(calPath, System.IO.Path.Combine(baseDir, "calibration.json"));
 
             engine = new DraftEngine(baseDir);
-            engine.MatchupCacheUpdated += delegate
+            matchupUpdatedHandler = delegate
             {
-                Dispatcher.BeginInvoke((Action)delegate { RefreshAnalysisAndArena(); });
+                if (isClosing) return;
+                try
+                {
+                    Dispatcher d = Dispatcher;
+                    if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                    d.BeginInvoke((Action)delegate
+                    {
+                        if (!isClosing) RefreshAnalysisAndArena();
+                    });
+                }
+                catch { }
             };
+            engine.MatchupCacheUpdated += matchupUpdatedHandler;
 
             matcher = new HeroMatcher();
             matcher.LoadTemplates(engine.Heroes, System.IO.Path.Combine(baseDir, "templates"));
@@ -1210,8 +1419,9 @@ namespace KiruyhaDraft
             imgCache.ImageLoaded += ApplyLoadedImage;
 
             LoadState();
+            lastSavedSettingsSig = ComputeCloudSettingsSig();
             discordSession = CloudSyncService.LoadSession();
-            lastCloudSettingsSig = ComputeCloudSettingsSig();
+            lastCloudSettingsSig = lastSavedSettingsSig;
             ConfigureWindow();
             BuildStyles();
             BuildLayout();
@@ -1229,14 +1439,19 @@ namespace KiruyhaDraft
         private void ConfigureWindow()
         {
             Title = "DotaDrafter";
-            Width = 1420;
-            Height = 880;
-            MinWidth = 980;
-            MinHeight = 640;
+            Rect wa = SystemParameters.WorkArea;
+            double maxW = Math.Max(480, wa.Width - 16);
+            double maxH = Math.Max(360, wa.Height - 16);
+            MinWidth = Math.Min(980, maxW);
+            MinHeight = Math.Min(640, maxH);
+            Width = Math.Min(1420, maxW);
+            Height = Math.Min(880, maxH);
+            Left = wa.Left + Math.Max(0, (wa.Width - Width) / 2.0);
+            Top = wa.Top + Math.Max(0, (wa.Height - Height) / 2.0);
             Background = Theme.Bg;
             Foreground = Theme.Text1;
             FontFamily = Theme.Sans;
-            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            WindowStartupLocation = WindowStartupLocation.Manual;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
 
@@ -1254,10 +1469,18 @@ namespace KiruyhaDraft
                 }
                 catch { }
             };
+            AttachFastDragHook(this);
 
             PreviewKeyDown += OnWindowPreviewKeyDown;
+            PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (listeningHotkey && hotkeyBtn != null && !IsDescendantOf(e.OriginalSource as DependencyObject, hotkeyBtn))
+                    CancelHotkeyListening();
+            };
+            Deactivated += delegate { CancelHotkeyListening(); };
             Closing += delegate
             {
+                isClosing = true;
                 Cleanup();
             };
             Closed += delegate
@@ -1271,22 +1494,39 @@ namespace KiruyhaDraft
             Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), Theme.CreateDarkScrollBarStyle());
         }
 
+        private void SafeTrayInvoke(Action action)
+        {
+            if (isClosing || action == null) return;
+            try
+            {
+                Dispatcher d = Dispatcher;
+                if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                d.BeginInvoke((Action)delegate
+                {
+                    if (isClosing) return;
+                    try { action(); } catch { }
+                });
+            }
+            catch { }
+        }
+
         private void InitTrayAndTimers()
         {
             scanTimer = new DispatcherTimer();
             scanTimer.Interval = TimeSpan.FromMilliseconds(2000);
             scanTimer.Tick += delegate
             {
+                if (isClosing) return;
                 if (hotkeyBtn != null && !string.IsNullOrEmpty(lastBoundsLabel))
-            {
-                hotkeyBtn.ToolTip = "Нажмите, чтобы изменить клавишу • " + lastBoundsLabel;
-            }
-            if (overlayWin != null)
-            {
-                int rLeft = GetRemainingSeconds();
-                overlayWin.UpdateStatus(rLeft > 0 ? string.Format("{0}:{1:D2}", rLeft / 60, rLeft % 60) : cal.HotkeyLabel, rLeft > 0);
-            }
-            int rem = GetRemainingSeconds();
+                {
+                    hotkeyBtn.ToolTip = "Нажмите, чтобы изменить клавишу • " + lastBoundsLabel;
+                }
+                if (overlayWin != null)
+                {
+                    int rLeft = GetRemainingSeconds();
+                    overlayWin.UpdateStatus(rLeft > 0 ? string.Format("{0}:{1:D2}", rLeft / 60, rLeft % 60) : cal.HotkeyLabel, rLeft > 0);
+                }
+                int rem = GetRemainingSeconds();
                 UpdateHotkeyButtonUI();
                 if (rem <= 0)
                 {
@@ -1299,11 +1539,12 @@ namespace KiruyhaDraft
             };
 
             // Update countdown every second cleanly while scanning
-            DispatcherTimer uiTick = new DispatcherTimer();
+            uiTick = new DispatcherTimer();
             uiTick.Interval = TimeSpan.FromSeconds(1);
             uiTick.Tick += delegate
             {
-                if (GetRemainingSeconds() > 0 || scanTimer.IsEnabled)
+                if (isClosing) return;
+                if (GetRemainingSeconds() > 0 || (scanTimer != null && scanTimer.IsEnabled))
                     UpdateHotkeyButtonUI();
             };
             uiTick.Start();
@@ -1321,6 +1562,7 @@ namespace KiruyhaDraft
             cloudPushTimer.Tick += delegate
             {
                 cloudPushTimer.Stop();
+                if (isClosing) return;
                 if (discordSession != null && CloudSyncService.IsCloudApiConfigured())
                 {
                     string sig = ComputeCloudSettingsSig();
@@ -1333,17 +1575,28 @@ namespace KiruyhaDraft
 
             hotkeyPoller = new GlobalHotkeyPoller();
             hotkeyPoller.SetHotkey(cal.HotkeyMods, cal.HotkeyVk);
-            hotkeyPoller.HotkeyPressed += delegate
+            hotkeyPressedHandler = delegate
             {
-                Dispatcher.BeginInvoke((Action)delegate { StartTimedScan(); });
+                if (isClosing) return;
+                try
+                {
+                    Dispatcher d = Dispatcher;
+                    if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                    d.BeginInvoke((Action)delegate
+                    {
+                        if (!isClosing) StartTimedScan();
+                    });
+                }
+                catch { }
             };
+            hotkeyPoller.HotkeyPressed += hotkeyPressedHandler;
 
             tray = new NotifyIcon();
             try
             {
                 using (Stream s = EmbeddedAssets.OpenStream("assets/dota.ico"))
                 {
-                    if (s != null) tray.Icon = new Icon(s);
+                    if (s != null) { tray.Icon = new Icon(s); ownsTrayIcon = true; }
                     else tray.Icon = SystemIcons.Application;
                 }
             }
@@ -1353,36 +1606,76 @@ namespace KiruyhaDraft
             System.Windows.Forms.ContextMenu cm = new System.Windows.Forms.ContextMenu();
             cm.MenuItems.Add("Открыть DotaDrafter", delegate
             {
-                Dispatcher.BeginInvoke((Action)delegate { Show(); WindowState = WindowState.Normal; Activate(); });
+                SafeTrayInvoke(delegate { Show(); WindowState = WindowState.Normal; Activate(); });
             });
             cm.MenuItems.Add("Запустить скан (All Pick 2:10 / CM 6:00)", delegate
             {
-                Dispatcher.BeginInvoke((Action)delegate { StartTimedScan(); });
+                SafeTrayInvoke(delegate { StartTimedScan(); });
             });
             cm.MenuItems.Add("Проверить обновления", delegate
             {
-                Dispatcher.BeginInvoke((Action)delegate { CheckForAppUpdates(true); });
+                SafeTrayInvoke(delegate { CheckForAppUpdates(true); });
             });
             cm.MenuItems.Add("Выход", delegate
             {
+                if (isClosing) return;
                 forceExit = true;
-                Dispatcher.BeginInvoke((Action)delegate { Close(); });
+                SafeTrayInvoke(delegate { Close(); });
             });
             tray.ContextMenu = cm;
             tray.DoubleClick += delegate
             {
-                Dispatcher.BeginInvoke((Action)delegate { Show(); WindowState = WindowState.Normal; Activate(); });
+                SafeTrayInvoke(delegate { Show(); WindowState = WindowState.Normal; Activate(); });
             };
         }
 
-        private void Cleanup()
+        public void Cleanup()
         {
+            isClosing = true;
+            if (cleanedUp) return;
+            cleanedUp = true;
+
+            try { if (engine != null && matchupUpdatedHandler != null) engine.MatchupCacheUpdated -= matchupUpdatedHandler; } catch { }
+            try { if (imgCache != null) imgCache.ImageLoaded -= ApplyLoadedImage; } catch { }
+            try { if (hotkeyPoller != null && hotkeyPressedHandler != null) hotkeyPoller.HotkeyPressed -= hotkeyPressedHandler; } catch { }
+
             try { if (cmView != null) { cmView.DisposeTimers(); cmView = null; } } catch { }
-            try { if (overlayWin != null) { overlayWin.Close(); overlayWin = null; } } catch { }
+            try
+            {
+                MiniOverlayWindow ow = overlayWin;
+                overlayWin = null;
+                if (ow != null) ow.Close();
+            }
+            catch { }
             try { if (scanTimer != null) scanTimer.Stop(); } catch { }
+            try { if (uiTick != null) uiTick.Stop(); } catch { }
+            try { if (toastTimer != null) toastTimer.Stop(); } catch { }
             try { if (cloudPushTimer != null) cloudPushTimer.Stop(); } catch { }
             try { if (hotkeyPoller != null) hotkeyPoller.Dispose(); } catch { }
-            try { if (tray != null) { tray.Visible = false; tray.Dispose(); } } catch { }
+            try
+            {
+                if (tray != null)
+                {
+                    tray.Visible = false;
+                    try
+                    {
+                        Icon ic = tray.Icon;
+                        tray.Icon = null;
+                        if (ownsTrayIcon && ic != null) ic.Dispose();
+                    }
+                    catch { }
+                    try
+                    {
+                        System.Windows.Forms.ContextMenu cm = tray.ContextMenu;
+                        tray.ContextMenu = null;
+                        if (cm != null) cm.Dispose();
+                    }
+                    catch { }
+                    tray.Dispose();
+                    tray = null;
+                }
+            }
+            catch { }
             if (!forceExit) { /* allow full exit on window close */ }
         }
 
@@ -1451,42 +1744,75 @@ namespace KiruyhaDraft
                 });
         }
 
+        private void UpdateOverlayButtonUI(bool active)
+        {
+            if (overlayToggleBtn == null) return;
+            overlayToggleBtn.Background = active ? Theme.AccentDim : Theme.Transparent;
+            overlayToggleBtn.BorderBrush = active ? Theme.Accent : Theme.Border;
+            overlayToggleBtn.Foreground = active ? Theme.Accent : Theme.Text2;
+        }
+
+        private void CloseOverlay()
+        {
+            MiniOverlayWindow ow = overlayWin;
+            overlayWin = null;
+            UpdateOverlayButtonUI(false);
+            if (ow != null)
+            {
+                try { ow.Close(); } catch { }
+            }
+        }
+
         private void ToggleOverlay()
         {
+            CancelHotkeyListening();
             if (overlayWin == null)
             {
-                overlayWin = new MiniOverlayWindow(
+                MiniOverlayWindow created = new MiniOverlayWindow(
                     engine,
                     imgCache,
-                    delegate { ToggleOverlay(); },
+                    CloseOverlay,
                     delegate
                     {
                         if (overlayWin != null)
                         {
-                            overlayLeft = overlayWin.Left;
-                            overlayTop = overlayWin.Top;
-                            overlayWidth = overlayWin.Width;
-                            settingsUpdatedAt = DateTime.UtcNow.ToString("o");
-                            SaveState(true);
+                            double nl = overlayWin.Left;
+                            double nt = overlayWin.Top;
+                            double nw = overlayWin.Width;
+                            bool ok;
+                            MiniOverlayWindow.ClampToVirtualScreen(ref nl, ref nt, overlayWin.ActualWidth > 0 ? overlayWin.ActualWidth : nw, overlayWin.ActualHeight > 0 ? overlayWin.ActualHeight : 140, out ok);
+                            if (!ok) return;
+                            if (Math.Abs(nl - overlayWin.Left) > 0.5) overlayWin.Left = nl;
+                            if (Math.Abs(nt - overlayWin.Top) > 0.5) overlayWin.Top = nt;
+                            if (Math.Abs(nl - overlayLeft) > 0.5 || Math.Abs(nt - overlayTop) > 0.5 || Math.Abs(nw - overlayWidth) > 0.5)
+                            {
+                                overlayLeft = nl;
+                                overlayTop = nt;
+                                overlayWidth = nw;
+                                SaveState(true);
+                            }
                         }
                     },
                     overlayLeft,
                     overlayTop,
                     overlayWidth);
-                overlayWin.Show();
-                overlayToggleBtn.Background = Theme.AccentDim;
-                overlayToggleBtn.BorderBrush = Theme.Accent;
-                overlayToggleBtn.Foreground = Theme.Accent;
+                overlayWin = created;
+                created.Closed += delegate
+                {
+                    if (overlayWin == created)
+                    {
+                        overlayWin = null;
+                        UpdateOverlayButtonUI(false);
+                    }
+                };
+                created.Show();
+                UpdateOverlayButtonUI(true);
                 RefreshOverlay();
                 ShowToast("Оверлей включён (можно перетаскивать мышкой)");
             }
             else
             {
-                try { overlayWin.Close(); } catch { }
-                overlayWin = null;
-                overlayToggleBtn.Background = Theme.Transparent;
-                overlayToggleBtn.BorderBrush = Theme.Border;
-                overlayToggleBtn.Foreground = Theme.Text2;
+                CloseOverlay();
             }
         }
 
@@ -1501,7 +1827,7 @@ namespace KiruyhaDraft
 
             int rc = radiantIds.Count, dc = direIds.Count;
             bool isLp = (rc == 4 && dc == 4) || (rc == 4 && dc == 5) || (rc == 5 && dc == 4);
-            string side = (rc == 4 && dc == 5) ? "radiant" : (rc == 5 && dc == 4 ? "dire" : mySide);
+            string side = (rc == 4 && dc == 4) ? viewSide : ((rc == 4 && dc == 5) ? "radiant" : (rc == 5 && dc == 4 ? "dire" : mySide));
             string opp = side == "radiant" ? "dire" : "radiant";
             List<HeroData> ally = GetTeamHeroes(side);
             List<HeroData> enemy = GetTeamHeroes(opp);
@@ -1509,7 +1835,8 @@ namespace KiruyhaDraft
             bool usePool = poolOnly && myPool.Count > 0;
             HashSet<int> pf = usePool ? myPool : null;
             int emptyRole = side == "radiant" ? radEmptyRole : direEmptyRole;
-            LastPickAdvice lp = isLp ? engine.GetLastPickAdvice(ally, enemy, aRoles, lastPickRoleOverride, pf, emptyRole) : null;
+            int lpOverride = (lastPickRoleSide == side) ? lastPickRoleOverride : 0;
+            LastPickAdvice lp = isLp ? engine.GetLastPickAdvice(ally, enemy, aRoles, lpOverride, pf, emptyRole) : null;
             RecommendationSet recs = (!isLp && ally.Count < 5 && (ally.Count + enemy.Count) > 0)
                 ? engine.RecommendHeroes(ally, enemy, 0, aRoles, false, 3, pf)
                 : null;
@@ -1524,6 +1851,7 @@ namespace KiruyhaDraft
 
         private void StartTimedScan()
         {
+            if (isClosing) return;
             // Ignore hotkey while a scan session is already running (do not reset the timer)
             if (GetRemainingSeconds() > 0) return;
             bool isCm = cmDemoActive;
@@ -1548,67 +1876,151 @@ namespace KiruyhaDraft
 
         private void TriggerScanAsync()
         {
-            if (matcher.Count == 0) return;
+            if (isClosing || matcher.Count == 0) return;
             if (Interlocked.CompareExchange(ref scanBusy, 1, 0) != 0) return;
             CalibrationConfig cSnap = cal;
             bool isCm = cmDemoActive;
+            int gen = Thread.VolatileRead(ref scanGen);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
+                    if (gen != Thread.VolatileRead(ref scanGen) || isClosing) return;
                     if (isCm)
                     {
                         CmScanResult csr = RunCmScanCore(cSnap);
-                        int totalFound = csr != null ? (csr.RadPicks.Count + csr.DirePicks.Count + csr.RadBans.Count + csr.DireBans.Count) : 0;
+                        if (gen != Thread.VolatileRead(ref scanGen) || isClosing) return;
+                        int totalFound = csr != null ? ((csr.RadPicks != null ? csr.RadPicks.Count : 0) + (csr.DirePicks != null ? csr.DirePicks.Count : 0) + (csr.RadBans != null ? csr.RadBans.Count : 0) + (csr.DireBans != null ? csr.DireBans.Count : 0)) : 0;
                         if (csr != null && (totalFound > 0 || !string.IsNullOrEmpty(csr.DetectedSide)) && csr.Signature != lastCmScanSig)
                         {
-                            lastCmScanSig = csr.Signature;
-                            Dispatcher.BeginInvoke((Action)delegate
+                            try
                             {
-                                if (cmView != null) cmView.ApplyScanResult(csr, manualSideLock);
-                                List<int> allIds = new List<int>();
-                                allIds.AddRange(csr.RadPicks);
-                                allIds.AddRange(csr.DirePicks);
-                                if (allIds.Count > 0) engine.SyncMatchupsAsync(allIds);
-                                ShowToast(string.Format("CM скан: Свет {0}/5 (баны {1}/7) • Тьма {2}/5 (баны {3}/7)",
-                                    csr.RadPicks.Count, csr.RadBans.Count, csr.DirePicks.Count, csr.DireBans.Count));
-                            });
+                                Dispatcher d = Dispatcher;
+                                if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                                d.BeginInvoke((Action)delegate
+                                {
+                                    if (gen != Thread.VolatileRead(ref scanGen) || isClosing || !cmDemoActive) return;
+                                    if (csr.Signature == lastCmScanSig) return;
+                                    lastCmScanSig = csr.Signature;
+                                    if (cmView != null) cmView.ApplyScanResult(csr, manualSideLock);
+                                    List<int> allIds = new List<int>();
+                                    if (csr.RadPicks != null) allIds.AddRange(csr.RadPicks);
+                                    if (csr.DirePicks != null) allIds.AddRange(csr.DirePicks);
+                                    if (allIds.Count > 0) engine.SyncMatchupsAsync(allIds);
+                                    ShowToast(string.Format("CM скан: Свет {0}/5 (баны {1}/7) • Тьма {2}/5 (баны {3}/7)",
+                                        csr.RadPicks != null ? csr.RadPicks.Count : 0,
+                                        csr.RadBans != null ? csr.RadBans.Count : 0,
+                                        csr.DirePicks != null ? csr.DirePicks.Count : 0,
+                                        csr.DireBans != null ? csr.DireBans.Count : 0));
+                                });
+                            }
+                            catch { }
                         }
                         return;
                     }
 
                     ScanResult sr = RunScanCore(cSnap);
-                    if (sr != null && ((sr.RadiantIds.Count + sr.DireIds.Count > 0) || !string.IsNullOrEmpty(sr.DetectedSide)) && sr.Signature != lastScanSig)
+                    if (gen != Thread.VolatileRead(ref scanGen) || isClosing) return;
+                    int srCount = sr != null ? ((sr.RadiantIds != null ? sr.RadiantIds.Count : 0) + (sr.DireIds != null ? sr.DireIds.Count : 0)) : 0;
+                    if (sr != null && (srCount > 0 || !string.IsNullOrEmpty(sr.DetectedSide)) && sr.Signature != lastScanSig)
                     {
-                        lastScanSig = sr.Signature;
-                        Dispatcher.BeginInvoke((Action)delegate
+                        try
                         {
-                            radiantIds = sr.RadiantIds;
-                            direIds = sr.DireIds;
-                            radRoles = sr.RadRoles;
-                            direRoles = sr.DireRoles;
-                            radEmptyRole = sr.RadEmptyRole;
-                            direEmptyRole = sr.DireEmptyRole;
-                            bool sideAutoChanged = false;
-                            if (!manualSideLock && !string.IsNullOrEmpty(sr.DetectedSide) && sr.DetectedSide != mySide)
+                            Dispatcher d = Dispatcher;
+                            if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                            d.BeginInvoke((Action)delegate
                             {
-                                mySide = sr.DetectedSide;
-                                viewSide = sr.DetectedSide;
-                                sideAutoChanged = true;
-                            }
-                            SaveState();
-                            RenderAll();
-                            SyncDraftMatchups();
-                            int rc = radRoles.Count + direRoles.Count;
-                            string sideSuffix = sideAutoChanged ? (" • Вы: " + (mySide == "radiant" ? "Свет" : "Тьма")) : "";
-                            string emptyRoleNote = "";
-                            int myEmpty = mySide == "radiant" ? radEmptyRole : direEmptyRole;
-                            if ((mySide == "radiant" ? radiantIds.Count : direIds.Count) == 4 && myEmpty >= 1 && myEmpty <= 5)
-                                emptyRoleNote = " • Ластпик: " + engine.GetPosLabel(myEmpty);
-                            ShowToast((rc > 0
-                                ? string.Format("С экрана: Свет {0}/5 • Тьма {1}/5 • Ролей: {2}", radiantIds.Count, direIds.Count, rc)
-                                : string.Format("С экрана: Свет {0}/5 • Тьма {1}/5", radiantIds.Count, direIds.Count)) + sideSuffix + emptyRoleNote);
-                        });
+                                if (gen != Thread.VolatileRead(ref scanGen) || isClosing || cmDemoActive) return;
+                                if (sr.Signature == lastScanSig) return;
+                                lastScanSig = sr.Signature;
+
+                                HashSet<int> seen = new HashSet<int>();
+                                List<int> newRad = new List<int>();
+                                if (sr.RadiantIds != null)
+                                {
+                                    foreach (int id in sr.RadiantIds)
+                                    {
+                                        if (newRad.Count >= 5) break;
+                                        if (engine.HeroById.ContainsKey(id) && seen.Add(id)) newRad.Add(id);
+                                    }
+                                }
+                                List<int> newDire = new List<int>();
+                                if (sr.DireIds != null)
+                                {
+                                    foreach (int id in sr.DireIds)
+                                    {
+                                        if (newDire.Count >= 5) break;
+                                        if (engine.HeroById.ContainsKey(id) && seen.Add(id)) newDire.Add(id);
+                                    }
+                                }
+
+                                HashSet<int> radSet = new HashSet<int>(newRad);
+                                HashSet<int> direSet = new HashSet<int>(newDire);
+                                Dictionary<int, int> mergedRadRoles = new Dictionary<int, int>();
+                                if (sr.RadRoles != null)
+                                {
+                                    foreach (var kv in sr.RadRoles)
+                                        if (radSet.Contains(kv.Key) && kv.Value >= 1 && kv.Value <= 5) mergedRadRoles[kv.Key] = kv.Value;
+                                }
+                                HashSet<int> keepManualRad = new HashSet<int>();
+                                foreach (int hid in manualRadRoles)
+                                {
+                                    int manualRole;
+                                    if (radSet.Contains(hid) && radRoles.TryGetValue(hid, out manualRole) && manualRole >= 1 && manualRole <= 5)
+                                    {
+                                        mergedRadRoles[hid] = manualRole;
+                                        keepManualRad.Add(hid);
+                                    }
+                                }
+                                manualRadRoles = keepManualRad;
+
+                                Dictionary<int, int> mergedDireRoles = new Dictionary<int, int>();
+                                if (sr.DireRoles != null)
+                                {
+                                    foreach (var kv in sr.DireRoles)
+                                        if (direSet.Contains(kv.Key) && kv.Value >= 1 && kv.Value <= 5) mergedDireRoles[kv.Key] = kv.Value;
+                                }
+                                HashSet<int> keepManualDire = new HashSet<int>();
+                                foreach (int hid in manualDireRoles)
+                                {
+                                    int manualRole;
+                                    if (direSet.Contains(hid) && direRoles.TryGetValue(hid, out manualRole) && manualRole >= 1 && manualRole <= 5)
+                                    {
+                                        mergedDireRoles[hid] = manualRole;
+                                        keepManualDire.Add(hid);
+                                    }
+                                }
+                                manualDireRoles = keepManualDire;
+
+                                radiantIds = newRad;
+                                direIds = newDire;
+                                radRoles = mergedRadRoles;
+                                direRoles = mergedDireRoles;
+                                radEmptyRole = sr.RadEmptyRole;
+                                direEmptyRole = sr.DireEmptyRole;
+                                bool sideAutoChanged = false;
+                                if (!manualSideLock && (sr.DetectedSide == "radiant" || sr.DetectedSide == "dire") && sr.DetectedSide != mySide)
+                                {
+                                    mySide = sr.DetectedSide;
+                                    viewSide = sr.DetectedSide;
+                                    sideAutoChanged = true;
+                                    if (cmView != null) cmView.SyncMySide(mySide);
+                                }
+                                SaveState();
+                                RenderAll();
+                                SyncDraftMatchups();
+                                int rc = radRoles.Count + direRoles.Count;
+                                string sideSuffix = sideAutoChanged ? (" • Вы: " + (mySide == "radiant" ? "Свет" : "Тьма")) : "";
+                                string emptyRoleNote = "";
+                                int myEmpty = mySide == "radiant" ? radEmptyRole : direEmptyRole;
+                                if ((mySide == "radiant" ? radiantIds.Count : direIds.Count) == 4 && myEmpty >= 1 && myEmpty <= 5)
+                                    emptyRoleNote = " • Ластпик: " + engine.GetPosLabel(myEmpty);
+                                ShowToast((rc > 0
+                                    ? string.Format("С экрана: Свет {0}/5 • Тьма {1}/5 • Ролей: {2}", radiantIds.Count, direIds.Count, rc)
+                                    : string.Format("С экрана: Свет {0}/5 • Тьма {1}/5", radiantIds.Count, direIds.Count)) + sideSuffix + emptyRoleNote);
+                            });
+                        }
+                        catch { }
                     }
                 }
                 catch { }
@@ -1778,6 +2190,16 @@ namespace KiruyhaDraft
             return cmStabilizer.BuildStableResult(bLabel, rRoles, dRoles);
         }
 
+        private void CancelHotkeyListening()
+        {
+            if (!listeningHotkey) return;
+            listeningHotkey = false;
+            if (hotkeyPoller != null) hotkeyPoller.SetPaused(false);
+            if (hotkeyBtn != null) hotkeyBtn.BorderBrush = Theme.Border;
+            if (hotkeyText != null) hotkeyText.Foreground = Theme.Text2;
+            UpdateHotkeyButtonUI();
+        }
+
         private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
         {
             if (!listeningHotkey) return;
@@ -1788,22 +2210,65 @@ namespace KiruyhaDraft
                 key == Key.LeftShift || key == Key.RightShift || key == Key.LWin || key == Key.RWin)
                 return;
 
+            ModifierKeys mk = Keyboard.Modifiers;
             if (key == Key.Escape)
             {
-                listeningHotkey = false;
-                hotkeyPoller.SetPaused(false);
-                UpdateHotkeyButtonUI();
+                if ((mk & ModifierKeys.Control) != 0)
+                {
+                    ShowToast("Ctrl+Esc открывает меню Пуск — выберите другое сочетание");
+                    return;
+                }
+                CancelHotkeyListening();
                 return;
             }
 
             int mods = 0;
             List<string> parts = new List<string>();
-            ModifierKeys mk = Keyboard.Modifiers;
             if ((mk & ModifierKeys.Control) != 0) { mods |= 0x0002; parts.Add("Ctrl"); }
             if ((mk & ModifierKeys.Alt) != 0) { mods |= 0x0001; parts.Add("Alt"); }
             if ((mk & ModifierKeys.Shift) != 0) { mods |= 0x0004; parts.Add("Shift"); }
 
             int vk = KeyInterop.VirtualKeyFromKey(key);
+            if (vk <= 0 || vk > 255)
+            {
+                ShowToast("Эта клавиша не поддерживается для хоткея");
+                return;
+            }
+
+            bool ctrl = (mods & 0x0002) != 0;
+            bool alt = (mods & 0x0001) != 0;
+            bool shift = (mods & 0x0004) != 0;
+            if (alt && vk == 0x73)
+            {
+                ShowToast("Alt+F4 нельзя назначить — закроет Dota 2");
+                return;
+            }
+            if (shift && !ctrl && !alt && ((vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39)))
+            {
+                ShowToast("Shift+буква/цифра нельзя назначить — мешает вводу текста");
+                return;
+            }
+            if (ctrl && !alt && !shift && (vk == 0x43 || vk == 0x56 || vk == 0x58 || vk == 0x41 || vk == 0x5A))
+            {
+                ShowToast("Ctrl+C/V/X/A/Z заняты системными командами");
+                return;
+            }
+            if (alt && vk == 0x0D)
+            {
+                ShowToast("Alt+Enter нельзя назначить — системная комбинация");
+                return;
+            }
+            if (ctrl && vk == 0x1B)
+            {
+                ShowToast("Ctrl+Esc открывает меню Пуск — выберите другое сочетание");
+                return;
+            }
+            if (alt && vk == 0x20)
+            {
+                ShowToast("Alt+Space открывает системное меню окна");
+                return;
+            }
+
             bool isFn = (vk >= 112 && vk <= 123) || vk == 19 || vk == 33 || vk == 34 || vk == 35 || vk == 36 || vk == 45 || vk == 145;
             if (mods == 0 && !isFn)
             {
@@ -1814,17 +2279,25 @@ namespace KiruyhaDraft
             string kName = key.ToString();
             if (kName.Length == 2 && kName[0] == 'D' && char.IsDigit(kName[1])) kName = kName.Substring(1);
             parts.Add(kName);
-            string label = string.Join("+", parts.ToArray());
+            string label = string.Join("+", parts.ToArray()).Trim();
+            if (label.Length > 32) label = label.Substring(0, 32).Trim();
+            if (label.Length == 0) label = "Ctrl+L";
 
             listeningHotkey = false;
-            hotkeyPoller.SetHotkey(mods, vk);
-            hotkeyPoller.SetPaused(false);
+            if (hotkeyPoller != null)
+            {
+                hotkeyPoller.SetHotkey(mods, vk);
+                hotkeyPoller.SetPaused(false);
+            }
+            if (hotkeyBtn != null) hotkeyBtn.BorderBrush = Theme.Border;
+            if (hotkeyText != null) hotkeyText.Foreground = Theme.Text2;
             cal.HotkeyMods = mods;
             cal.HotkeyVk = vk;
             cal.HotkeyLabel = label;
+            cal.Sanitize();
             cal.Save(calPath);
             UpdateHotkeyButtonUI();
-            ScheduleCloudPush();
+            SaveState(true);
             ShowToast("Клавиша сохранена: " + label);
         }
 
@@ -1875,19 +2348,53 @@ namespace KiruyhaDraft
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 SavedState st = js.Deserialize<SavedState>(File.ReadAllText(statePath, Encoding.UTF8));
                 if (st == null) return;
-                radiantIds = (st.radiant ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)).Take(5).ToList();
-                direIds = (st.dire ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)).Take(5).ToList();
+                HashSet<int> seen = new HashSet<int>();
+                radiantIds = new List<int>();
+                if (st.radiant != null)
+                {
+                    foreach (int id in st.radiant)
+                    {
+                        if (radiantIds.Count >= 5) break;
+                        if (engine.HeroById.ContainsKey(id) && seen.Add(id))
+                            radiantIds.Add(id);
+                    }
+                }
+                direIds = new List<int>();
+                if (st.dire != null)
+                {
+                    foreach (int id in st.dire)
+                    {
+                        if (direIds.Count >= 5) break;
+                        if (engine.HeroById.ContainsKey(id) && seen.Add(id))
+                            direIds.Add(id);
+                    }
+                }
+                HashSet<int> radSet = new HashSet<int>(radiantIds);
+                HashSet<int> direSet = new HashSet<int>(direIds);
                 radRoles = new Dictionary<int, int>();
                 direRoles = new Dictionary<int, int>();
-                if (st.radRoles != null) foreach (var kv in st.radRoles) { int id; if (int.TryParse(kv.Key, out id) && kv.Value >= 1 && kv.Value <= 5) radRoles[id] = kv.Value; }
-                if (st.direRoles != null) foreach (var kv in st.direRoles) { int id; if (int.TryParse(kv.Key, out id) && kv.Value >= 1 && kv.Value <= 5) direRoles[id] = kv.Value; }
+                if (st.radRoles != null) foreach (var kv in st.radRoles) { int id; if (int.TryParse(kv.Key, out id) && radSet.Contains(id) && kv.Value >= 1 && kv.Value <= 5) radRoles[id] = kv.Value; }
+                if (st.direRoles != null) foreach (var kv in st.direRoles) { int id; if (int.TryParse(kv.Key, out id) && direSet.Contains(id) && kv.Value >= 1 && kv.Value <= 5) direRoles[id] = kv.Value; }
                 if (st.viewSide == "radiant" || st.viewSide == "dire") viewSide = st.viewSide;
                 if (st.mySide == "radiant" || st.mySide == "dire") mySide = st.mySide;
-                myPool = new HashSet<int>((st.myPool ?? new List<int>()).Where(id => engine.HeroById.ContainsKey(id)));
+                myPool.Clear();
+                if (st.myPool != null)
+                {
+                    foreach (int id in st.myPool)
+                    {
+                        if (engine.HeroById.ContainsKey(id)) myPool.Add(id);
+                    }
+                }
                 poolOnly = st.poolOnly && myPool.Count > 0;
-                overlayLeft = st.overlayLeft;
-                overlayTop = st.overlayTop;
-                overlayWidth = (st.overlayWidth >= 420 && st.overlayWidth <= 1400) ? st.overlayWidth : 680;
+                overlayLeft = IsFinite(st.overlayLeft) ? st.overlayLeft : -1;
+                overlayTop = IsFinite(st.overlayTop) ? st.overlayTop : -1;
+                overlayWidth = (IsFinite(st.overlayWidth) && st.overlayWidth >= 420 && st.overlayWidth <= 1400) ? st.overlayWidth : 680;
+                if (!(overlayLeft == -1 && overlayTop == -1))
+                {
+                    bool validPos;
+                    MiniOverlayWindow.ClampToVirtualScreen(ref overlayLeft, ref overlayTop, overlayWidth, 140, out validPos);
+                    if (!validPos) { overlayLeft = -1; overlayTop = -1; }
+                }
                 settingsUpdatedAt = st.settingsUpdatedAt ?? "";
             }
             catch { }
@@ -1902,6 +2409,17 @@ namespace KiruyhaDraft
         {
             try
             {
+                string curSig = ComputeCloudSettingsSig();
+                if (syncCloud && !string.IsNullOrEmpty(curSig) && curSig != lastSavedSettingsSig)
+                {
+                    settingsUpdatedAt = DateTime.UtcNow.ToString("o");
+                    lastSavedSettingsSig = curSig;
+                }
+                else if (!syncCloud && !string.IsNullOrEmpty(curSig))
+                {
+                    lastSavedSettingsSig = curSig;
+                }
+
                 SavedState st = new SavedState();
                 st.radiant = radiantIds;
                 st.dire = direIds;
@@ -1973,7 +2491,6 @@ namespace KiruyhaDraft
         {
             if (discordSession == null || !CloudSyncService.IsCloudApiConfigured() || cloudPushTimer == null) return;
             if (ComputeCloudSettingsSig() == lastCloudSettingsSig) return;
-            settingsUpdatedAt = DateTime.UtcNow.ToString("o");
             cloudPushTimer.Stop();
             cloudPushTimer.Start();
         }
@@ -1981,38 +2498,73 @@ namespace KiruyhaDraft
         private void ApplyCloudSettings(SyncedSettings s)
         {
             if (s == null) return;
-            if (s.hotkeyVk > 0)
+            if (s.hotkeyVk >= 1 && s.hotkeyVk <= 255 && s.hotkeyMods >= 0 && s.hotkeyMods <= 15)
             {
                 cal.HotkeyMods = s.hotkeyMods;
                 cal.HotkeyVk = s.hotkeyVk;
-                cal.HotkeyLabel = string.IsNullOrEmpty(s.hotkeyLabel) ? "Ctrl+L" : s.hotkeyLabel;
+                string lbl = s.hotkeyLabel != null ? s.hotkeyLabel.Trim() : "";
+                if (lbl.Length > 32) lbl = lbl.Substring(0, 32).Trim();
+                cal.HotkeyLabel = lbl.Length > 0 ? lbl : "Ctrl+L";
                 if (hotkeyPoller != null) hotkeyPoller.SetHotkey(cal.HotkeyMods, cal.HotkeyVk);
             }
-            if (s.calibration != null && s.calibration.RadW >= 0.05 && s.calibration.RadW <= 0.6 && s.calibration.DireW >= 0.05 && s.calibration.DireW <= 0.6)
+            if (s.calibration != null)
             {
-                cal.ScreenIndex = s.calibration.ScreenIndex;
-                cal.RadX = s.calibration.RadX;
-                cal.RadY = s.calibration.RadY;
-                cal.RadW = s.calibration.RadW;
-                cal.RadH = s.calibration.RadH;
-                cal.DireX = s.calibration.DireX;
-                cal.DireY = s.calibration.DireY;
-                cal.DireW = s.calibration.DireW;
-                cal.DireH = s.calibration.DireH;
-                cal.SlotGap = s.calibration.SlotGap;
-                cal.MinConf = s.calibration.MinConf;
+                CloudCalibrationData cc = s.calibration;
+                if (cc.ScreenIndex >= 0 && cc.ScreenIndex <= 8) cal.ScreenIndex = cc.ScreenIndex;
+                if (IsFinite(cc.RadX) && IsFinite(cc.RadW) && cc.RadX >= 0.0 && cc.RadX <= 0.9 && cc.RadW >= 0.05 && cc.RadW <= 0.6 && (cc.RadX + cc.RadW) <= 1.0)
+                {
+                    cal.RadX = cc.RadX;
+                    cal.RadW = cc.RadW;
+                }
+                if (IsFinite(cc.RadY) && IsFinite(cc.RadH) && cc.RadY >= 0.0 && cc.RadY <= 0.5 && cc.RadH >= 0.01 && cc.RadH <= 0.3 && (cc.RadY + cc.RadH) <= 1.0)
+                {
+                    cal.RadY = cc.RadY;
+                    cal.RadH = cc.RadH;
+                }
+                if (IsFinite(cc.DireX) && IsFinite(cc.DireW) && cc.DireX >= 0.1 && cc.DireX <= 0.95 && cc.DireW >= 0.05 && cc.DireW <= 0.6 && (cc.DireX + cc.DireW) <= 1.0)
+                {
+                    cal.DireX = cc.DireX;
+                    cal.DireW = cc.DireW;
+                }
+                if (IsFinite(cc.DireY) && IsFinite(cc.DireH) && cc.DireY >= 0.0 && cc.DireY <= 0.5 && cc.DireH >= 0.01 && cc.DireH <= 0.3 && (cc.DireY + cc.DireH) <= 1.0)
+                {
+                    cal.DireY = cc.DireY;
+                    cal.DireH = cc.DireH;
+                }
+                if (IsFinite(cc.SlotGap) && cc.SlotGap >= 0.0 && cc.SlotGap <= 0.5) cal.SlotGap = cc.SlotGap;
+                if (IsFinite(cc.MinConf) && cc.MinConf >= 0.30 && cc.MinConf <= 0.95) cal.MinConf = cc.MinConf;
             }
+            cal.Sanitize();
             cal.Save(calPath);
 
-            if (s.overlay != null && s.overlay.width >= 420 && s.overlay.width <= 1400)
+            if (s.overlay != null && IsFinite(s.overlay.width) && s.overlay.width >= 420 && s.overlay.width <= 1400)
             {
-                overlayLeft = s.overlay.left;
-                overlayTop = s.overlay.top;
                 overlayWidth = s.overlay.width;
+                if (IsFinite(s.overlay.left) && IsFinite(s.overlay.top))
+                {
+                    double cl = s.overlay.left;
+                    double ct = s.overlay.top;
+                    if (cl == -1 && ct == -1)
+                    {
+                        overlayLeft = -1;
+                        overlayTop = -1;
+                    }
+                    else
+                    {
+                        bool ok;
+                        double oh = (overlayWin != null && overlayWin.ActualHeight > 0) ? overlayWin.ActualHeight : 140;
+                        MiniOverlayWindow.ClampToVirtualScreen(ref cl, ref ct, overlayWidth, oh, out ok);
+                        if (ok)
+                        {
+                            overlayLeft = cl;
+                            overlayTop = ct;
+                        }
+                    }
+                }
                 if (overlayWin != null)
                 {
                     overlayWin.Width = overlayWidth;
-                    if (overlayLeft >= -200 && overlayTop >= -50)
+                    if (!(overlayLeft == -1 && overlayTop == -1) && IsFinite(overlayLeft) && IsFinite(overlayTop))
                     {
                         overlayWin.Left = overlayLeft;
                         overlayWin.Top = overlayTop;
@@ -2022,9 +2574,17 @@ namespace KiruyhaDraft
 
             if (s.myPool != null)
             {
-                myPool = new HashSet<int>(s.myPool.Where(id => engine.HeroById.ContainsKey(id)));
+                myPool.Clear();
+                foreach (int id in s.myPool)
+                {
+                    if (engine.HeroById.ContainsKey(id)) myPool.Add(id);
+                }
             }
-            if (s.mySide == "radiant" || s.mySide == "dire") mySide = s.mySide;
+            if (s.mySide == "radiant" || s.mySide == "dire")
+            {
+                mySide = s.mySide;
+                if (cmView != null) cmView.SyncMySide(mySide);
+            }
             poolOnly = s.poolOnly && myPool.Count > 0;
             if (!string.IsNullOrEmpty(s.updatedAt)) settingsUpdatedAt = s.updatedAt;
             SaveState(false);
@@ -2037,74 +2597,98 @@ namespace KiruyhaDraft
 
         private void PushCloudSettings(bool notifyUser, Action<string> onDone)
         {
-            if (discordSession == null)
+            DiscordSession expectedSession = discordSession;
+            if (expectedSession == null)
             {
                 if (onDone != null) onDone("Не выполнен вход в Discord.");
                 return;
             }
             SyncedSettings snap = BuildSyncedSettings();
             string snapSig = ComputeCloudSettingsSig();
-            CloudSyncService.PushSettingsAsync(discordSession, snap, delegate(string updatedAt, string err)
+            CloudSyncService.PushSettingsAsync(expectedSession, snap, delegate(string updatedAt, string err)
             {
-                Dispatcher.BeginInvoke((Action)delegate
+                try
                 {
-                    if (string.IsNullOrEmpty(err))
+                    Dispatcher d = Dispatcher;
+                    if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                    d.BeginInvoke((Action)delegate
                     {
-                        lastCloudSettingsSig = snapSig;
-                        if (notifyUser) ShowToast("Настройки сохранены в облако");
-                    }
-                    else if (notifyUser)
-                    {
-                        ShowToast("Ошибка облака: " + err);
-                    }
-                    if (onDone != null) onDone(err);
-                });
+                        if (isClosing || discordSession == null || !object.ReferenceEquals(discordSession, expectedSession))
+                        {
+                            if (onDone != null) onDone(discordSession == null ? "Вы вышли из аккаунта." : err);
+                            return;
+                        }
+                        if (string.IsNullOrEmpty(err))
+                        {
+                            lastCloudSettingsSig = snapSig;
+                            if (notifyUser) ShowToast("Настройки сохранены в облако");
+                        }
+                        else if (notifyUser)
+                        {
+                            ShowToast("Ошибка облака: " + err);
+                        }
+                        if (onDone != null) onDone(err);
+                    });
+                }
+                catch { }
             });
         }
 
         private void PullCloudSettings(bool pushIfEmpty, Action<string> onDone)
         {
-            if (discordSession == null)
+            DiscordSession expectedSession = discordSession;
+            if (expectedSession == null)
             {
                 if (onDone != null) onDone("Не выполнен вход в Discord.");
                 return;
             }
-            CloudSyncService.PullSettingsAsync(discordSession, delegate(SyncedSettings s, DiscordUserInfo u, string err)
+            CloudSyncService.PullSettingsAsync(expectedSession, delegate(SyncedSettings s, DiscordUserInfo u, string err)
             {
-                Dispatcher.BeginInvoke((Action)delegate
+                try
                 {
-                    if (string.IsNullOrEmpty(err))
+                    Dispatcher d = Dispatcher;
+                    if (d == null || d.HasShutdownStarted || d.HasShutdownFinished) return;
+                    d.BeginInvoke((Action)delegate
                     {
-                        if (u != null && discordSession != null)
+                        if (isClosing || discordSession == null || !object.ReferenceEquals(discordSession, expectedSession))
                         {
-                            discordSession.User = u;
-                            if (s != null && !string.IsNullOrEmpty(s.updatedAt)) discordSession.LastSyncUtc = s.updatedAt;
-                            CloudSyncService.SaveSession(discordSession);
-                            UpdateDiscordButtonUI();
+                            if (onDone != null) onDone(discordSession == null ? "Вы вышли из аккаунта." : err);
+                            return;
                         }
-                        if (s != null)
+                        if (string.IsNullOrEmpty(err))
                         {
-                            DateTime cloudDt = DateTime.MinValue, localDt = DateTime.MinValue;
-                            bool hasCloudDt = !string.IsNullOrEmpty(s.updatedAt) && DateTime.TryParse(s.updatedAt, out cloudDt);
-                            bool hasLocalDt = !string.IsNullOrEmpty(settingsUpdatedAt) && DateTime.TryParse(settingsUpdatedAt, out localDt);
-                            if (hasCloudDt && hasLocalDt && localDt.ToUniversalTime() > cloudDt.ToUniversalTime().AddSeconds(2))
+                            if (u != null)
                             {
-                                // Local settings are newer (e.g. edited offline) -> push to cloud instead of overwriting
+                                discordSession.User = u;
+                                if (s != null && !string.IsNullOrEmpty(s.updatedAt)) discordSession.LastSyncUtc = s.updatedAt;
+                                CloudSyncService.SaveSession(discordSession);
+                                UpdateDiscordButtonUI();
+                            }
+                            if (s != null)
+                            {
+                                DateTime cloudDt = DateTime.MinValue, localDt = DateTime.MinValue;
+                                bool hasCloudDt = !string.IsNullOrEmpty(s.updatedAt) && DateTime.TryParse(s.updatedAt, out cloudDt);
+                                bool hasLocalDt = !string.IsNullOrEmpty(settingsUpdatedAt) && DateTime.TryParse(settingsUpdatedAt, out localDt);
+                                if (hasCloudDt && hasLocalDt && localDt.ToUniversalTime() > cloudDt.ToUniversalTime().AddSeconds(2))
+                                {
+                                    // Local settings are newer (e.g. edited offline) -> push to cloud instead of overwriting
+                                    PushCloudSettings(false, null);
+                                }
+                                else
+                                {
+                                    ApplyCloudSettings(s);
+                                    ShowToast("Настройки загружены из облака");
+                                }
+                            }
+                            else if (pushIfEmpty)
+                            {
                                 PushCloudSettings(false, null);
                             }
-                            else
-                            {
-                                ApplyCloudSettings(s);
-                                ShowToast("Настройки загружены из облака");
-                            }
                         }
-                        else if (pushIfEmpty)
-                        {
-                            PushCloudSettings(false, null);
-                        }
-                    }
-                    if (onDone != null) onDone(err);
-                });
+                        if (onDone != null) onDone(err);
+                    });
+                }
+                catch { }
             });
         }
 
@@ -2154,6 +2738,7 @@ namespace KiruyhaDraft
 
         private void OpenDiscordDialog()
         {
+            CancelHotkeyListening();
             DiscordAccountDialog dlg = new DiscordAccountDialog(
                 this,
                 delegate { return discordSession; },
@@ -2179,6 +2764,7 @@ namespace KiruyhaDraft
 
         private void OpenFeedbackDialog()
         {
+            CancelHotkeyListening();
             string mode = cmDemoActive ? "Captains Mode" : "All Pick";
             FeedbackDialog dlg = new FeedbackDialog(this, delegate { return discordSession; }, AppVersion, mode);
             dlg.ShowDialog();
@@ -2236,8 +2822,8 @@ namespace KiruyhaDraft
 
         private void RemoveHero(string side, int heroId)
         {
-            if (side == "radiant") { radiantIds.Remove(heroId); radRoles.Remove(heroId); }
-            else { direIds.Remove(heroId); direRoles.Remove(heroId); }
+            if (side == "radiant") { radiantIds.Remove(heroId); radRoles.Remove(heroId); manualRadRoles.Remove(heroId); }
+            else { direIds.Remove(heroId); direRoles.Remove(heroId); manualDireRoles.Remove(heroId); }
             SaveState();
             RenderAll();
         }
@@ -2245,20 +2831,28 @@ namespace KiruyhaDraft
         private void CycleHeroRole(string side, int heroId)
         {
             Dictionary<int, int> map = side == "radiant" ? radRoles : direRoles;
+            HashSet<int> manualSet = side == "radiant" ? manualRadRoles : manualDireRoles;
             int cur = map.ContainsKey(heroId) ? map[heroId] : 0;
             int next = cur >= 5 ? 0 : cur + 1;
-            if (next == 0) { map.Remove(heroId); ShowToast("Позиция: авто-подбор"); }
-            else { map[heroId] = next; ShowToast("Позиция: " + next + " (" + engine.GetPosLabel(next) + ")"); }
+            if (next == 0) { map.Remove(heroId); manualSet.Remove(heroId); ShowToast("Позиция: авто-подбор"); }
+            else { map[heroId] = next; manualSet.Add(heroId); ShowToast("Позиция: " + next + " (" + engine.GetPosLabel(next) + ")"); }
             SaveState();
             RefreshAnalysisAndArena();
         }
 
         private void ClearDraft()
         {
+            CancelHotkeyListening();
+            Interlocked.Increment(ref scanGen);
+            if (scanTimer != null) scanTimer.Stop();
+            scanUntilUtc = DateTime.MinValue;
+            if (tray != null) tray.Text = "DotaDrafter";
             radiantIds.Clear();
             direIds.Clear();
             radRoles.Clear();
             direRoles.Clear();
+            manualRadRoles.Clear();
+            manualDireRoles.Clear();
             radEmptyRole = 0;
             direEmptyRole = 0;
             manualSideLock = false;
@@ -2266,6 +2860,7 @@ namespace KiruyhaDraft
             lastPickRoleOverride = 0;
             lastPickRoleSide = "";
             lastScanSig = "";
+            UpdateHotkeyButtonUI();
             SaveState();
             RenderAll();
             ShowToast("Драфт очищен");
@@ -2296,6 +2891,7 @@ namespace KiruyhaDraft
             manualSideLock = true;
             lastPickRoleOverride = 0;
             lastPickRoleSide = "";
+            if (cmView != null) cmView.SyncMySide(mySide);
             SaveState();
             RenderAll();
             ShowToast("Моя команда: " + (side == "radiant" ? "Свет" : "Тьма"));
@@ -2335,8 +2931,14 @@ namespace KiruyhaDraft
 
         private void ToggleCaptainsModeDemo(bool show)
         {
+            CancelHotkeyListening();
             if (show == cmDemoActive) return;
+            Interlocked.Increment(ref scanGen);
+            if (scanTimer != null) scanTimer.Stop();
+            scanUntilUtc = DateTime.MinValue;
+            if (tray != null) tray.Text = "DotaDrafter";
             cmDemoActive = show;
+            UpdateHotkeyButtonUI();
             if (show)
             {
                 if (cmView == null)
@@ -2355,6 +2957,10 @@ namespace KiruyhaDraft
                     if (toastIdx >= 0) rootGrid.Children.Insert(toastIdx, cmView);
                     else rootGrid.Children.Add(cmView);
                     UpdateHotkeyButtonUI();
+                }
+                else
+                {
+                    cmView.SyncMySide(mySide);
                 }
                 pageScroll.Visibility = Visibility.Collapsed;
                 cmView.SetVisible(true);
@@ -2503,15 +3109,18 @@ namespace KiruyhaDraft
             hkInner.Children.Add(hotkeyDot);
             hkInner.Children.Add(hotkeyText);
             hotkeyBtn.Child = hkInner;
-            hotkeyBtn.MouseLeftButtonUp += delegate
+            hotkeyBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
+                e.Handled = true;
                 listeningHotkey = !listeningHotkey;
-                hotkeyPoller.SetPaused(listeningHotkey);
+                if (hotkeyPoller != null) hotkeyPoller.SetPaused(listeningHotkey);
+                hotkeyBtn.BorderBrush = listeningHotkey ? Theme.AccentBorder : Theme.Border;
+                hotkeyText.Foreground = listeningHotkey ? Theme.Accent : Theme.Text2;
                 UpdateHotkeyButtonUI();
                 Focus();
             };
-            hotkeyBtn.MouseEnter += delegate { hotkeyBtn.BorderBrush = Theme.BorderStrong; hotkeyText.Foreground = Theme.Text1; };
-            hotkeyBtn.MouseLeave += delegate { hotkeyBtn.BorderBrush = Theme.Border; hotkeyText.Foreground = Theme.Text2; };
+            hotkeyBtn.MouseEnter += delegate { hotkeyBtn.BorderBrush = listeningHotkey ? Theme.AccentBorder : Theme.BorderStrong; hotkeyText.Foreground = listeningHotkey ? Theme.Accent : Theme.Text1; };
+            hotkeyBtn.MouseLeave += delegate { hotkeyBtn.BorderBrush = listeningHotkey ? Theme.AccentBorder : Theme.Border; hotkeyText.Foreground = listeningHotkey ? Theme.Accent : Theme.Text2; };
             ctrls.Children.Add(hotkeyBtn);
             UpdateHotkeyButtonUI();
 
@@ -2751,9 +3360,11 @@ namespace KiruyhaDraft
                 Foreground = Theme.Text1,
                 CaretBrush = Theme.Accent,
                 FontSize = 12.5,
+                MaxLength = 64,
                 VerticalContentAlignment = VerticalAlignment.Center
             };
             searchBox.RequestBringIntoView += delegate(object s, RequestBringIntoViewEventArgs e) { e.Handled = true; };
+            searchBox.GotKeyboardFocus += delegate { CancelHotkeyListening(); };
             searchBox.TextChanged += delegate
             {
                 searchQuery = searchBox.Text ?? "";
@@ -2940,8 +3551,9 @@ namespace KiruyhaDraft
             string gridSig = mapAttr + "|" + attrFilter + "|" + q + "|" +
                              string.Join(",", sortedTaken.ConvertAll(x => x.ToString()).ToArray()) + "|" +
                              string.Join(",", sortedPool.ConvertAll(x => x.ToString()).ToArray());
-            if (gridSig == lastGridSig && heroGrid.Children.Count > 0) return;
+            if (gridRenderedOnce && gridSig == lastGridSig) return;
             lastGridSig = gridSig;
+            gridRenderedOnce = true;
 
             double prevGridOffset = gridScroll != null ? gridScroll.VerticalOffset : 0;
             heroGridImgBindings.Clear();
@@ -2975,7 +3587,7 @@ namespace KiruyhaDraft
                     ClipToBounds = true,
                     Opacity = isTaken ? 0.25 : 1.0,
                     Cursor = isTaken ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand,
-                    ToolTip = h.name + (inPool ? " (в вашем пуле • ПКМ — убрать)" : " (ПКМ — добавить в пул)")
+                    ToolTip = isTaken ? (h.name + " (уже в драфте)") : (h.name + (inPool ? " (в вашем пуле • ПКМ — убрать)" : " (ПКМ — добавить в пул)"))
                 };
 
                 Grid g = new Grid();
@@ -2992,7 +3604,7 @@ namespace KiruyhaDraft
                 {
                     VerticalAlignment = VerticalAlignment.Bottom,
                     Padding = new Thickness(2, 8, 2, 2),
-                    Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90)
+                    Background = Theme.HeroScrim
                 };
                 scrim.Child = new TextBlock
                 {
@@ -3112,7 +3724,7 @@ namespace KiruyhaDraft
                     {
                         VerticalAlignment = VerticalAlignment.Bottom,
                         Padding = new Thickness(3, 12, 3, 3),
-                        Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(240, 10, 12, 14), 90)
+                        Background = Theme.HeroSlotScrim
                     };
                     scrim.Child = new TextBlock
                     {
@@ -3211,6 +3823,7 @@ namespace KiruyhaDraft
                     };
                     slot.MouseLeftButtonUp += delegate
                     {
+                        CancelHotkeyListening();
                         activeTarget = sSide;
                         RenderAll();
                         searchBox.Focus();
@@ -3284,9 +3897,9 @@ namespace KiruyhaDraft
             {
                 Border swBg = new Border { Background = Theme.Bg, BorderBrush = Theme.Border, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(2), Margin = new Thickness(0, 0, 10, 0) };
                 StackPanel swSp = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
-                System.Windows.Controls.Button bR = MakeFlatButton("Свет", side == "radiant" ? Theme.RadiantDim : Theme.Transparent, side == "radiant" ? Theme.Text1 : Theme.Text2, Theme.Transparent, new Thickness(9, 4, 9, 4), new CornerRadius(4), delegate { viewSide = "radiant"; lastPickRoleOverride = 0; SaveState(); RenderAll(); });
+                System.Windows.Controls.Button bR = MakeFlatButton("Свет", side == "radiant" ? Theme.RadiantDim : Theme.Transparent, side == "radiant" ? Theme.Text1 : Theme.Text2, Theme.Transparent, new Thickness(9, 4, 9, 4), new CornerRadius(4), delegate { viewSide = "radiant"; lastPickRoleOverride = 0; lastPickRoleSide = ""; SaveState(); RenderAll(); });
                 bR.FontSize = 11;
-                System.Windows.Controls.Button bD = MakeFlatButton("Тьма", side == "dire" ? Theme.DireDim : Theme.Transparent, side == "dire" ? Theme.Text1 : Theme.Text2, Theme.Transparent, new Thickness(9, 4, 9, 4), new CornerRadius(4), delegate { viewSide = "dire"; lastPickRoleOverride = 0; SaveState(); RenderAll(); });
+                System.Windows.Controls.Button bD = MakeFlatButton("Тьма", side == "dire" ? Theme.DireDim : Theme.Transparent, side == "dire" ? Theme.Text1 : Theme.Text2, Theme.Transparent, new Thickness(9, 4, 9, 4), new CornerRadius(4), delegate { viewSide = "dire"; lastPickRoleOverride = 0; lastPickRoleSide = ""; SaveState(); RenderAll(); });
                 bD.FontSize = 11;
                 swSp.Children.Add(bR);
                 swSp.Children.Add(bD);
@@ -3331,7 +3944,25 @@ namespace KiruyhaDraft
             head.Children.Add(hr);
             lastPickHost.Children.Add(head);
 
-            // Top 3 recommendation cards
+            // Top 3 recommendation cards (or empty state)
+            if (lp.Top.Count == 0)
+            {
+                Border emptyLp = new Border
+                {
+                    Background = Theme.Bg,
+                    BorderBrush = Theme.Border,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(14, 12, 14, 12)
+                };
+                string emptyMsg = pf != null
+                    ? ("В вашем пуле нет свободных героев для роли «" + lp.RoleMeta.Label + "». Отключите фильтр «Мой пул» или выберите другую роль.")
+                    : ("Нет подходящих свободных героев для роли «" + lp.RoleMeta.Label + "».");
+                emptyLp.Child = new TextBlock { Text = emptyMsg, FontSize = 12, Foreground = Theme.Text3, TextWrapping = TextWrapping.Wrap };
+                lastPickHost.Children.Add(emptyLp);
+                return;
+            }
+
             Grid picks = new Grid();
             picks.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.45, GridUnitType.Star) });
             picks.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -3747,7 +4378,8 @@ namespace KiruyhaDraft
             if (isLpSide)
             {
                 int emptyRole = side == "radiant" ? radEmptyRole : direEmptyRole;
-                LastPickRoleMeta lpMeta = engine.PickLastPickRole(engine.AssignPositions(ally, aRoles), lastPickRoleOverride, emptyRole);
+                int lpOverride = (lastPickRoleSide == side) ? lastPickRoleOverride : 0;
+                LastPickRoleMeta lpMeta = engine.PickLastPickRole(engine.AssignPositions(ally, aRoles), lpOverride, emptyRole);
                 if (roleFilter != lpMeta.Role)
                 {
                     System.Windows.Controls.Button hint = MakeFlatButton("Ластпик: " + lpMeta.Label + " →", Theme.Transparent, Theme.Accent, Theme.Transparent, new Thickness(6, 4, 6, 4), new CornerRadius(4), delegate { roleFilter = lpMeta.Role; RefreshAnalysisAndArena(); });
@@ -3779,6 +4411,20 @@ namespace KiruyhaDraft
             Border card = MakeCard();
             StackPanel sp = new StackPanel();
             sp.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 12) });
+
+            if (list.Count == 0)
+            {
+                string emptyMsg;
+                if (poolOnly && myPool.Count > 0)
+                    emptyMsg = "В вашем пуле нет подходящих свободных героев под выбранные фильтры.";
+                else if (roleFilter >= 1 && roleFilter <= 5)
+                    emptyMsg = "Нет свободных героев для роли «" + engine.GetPosLabel(roleFilter) + "».";
+                else
+                    emptyMsg = "Подходящих свободных героев не найдено.";
+                sp.Children.Add(new TextBlock { Text = emptyMsg, FontSize = 12, Foreground = Theme.Text3, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 4) });
+                card.Child = sp;
+                return card;
+            }
 
             foreach (HeroRecommendation item in list)
             {
@@ -4147,9 +4793,40 @@ namespace KiruyhaDraft
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        private static MainWindow activeWindow;
+        private static bool handlingCrash = false;
+
+        private static void LogCrash(string source, object errorObj)
+        {
+            try
+            {
+                string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DotaDrafter");
+                if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir);
+                string logPath = System.IO.Path.Combine(appDir, "crash.log");
+                string text = string.Format("[{0:o}] {1}: {2}{3}{3}",
+                    DateTime.UtcNow,
+                    source,
+                    errorObj != null ? errorObj.ToString() : "unknown",
+                    Environment.NewLine);
+                FileInfo fi = new FileInfo(logPath);
+                if (fi.Exists && fi.Length > 1048576) File.WriteAllText(logPath, text, new UTF8Encoding(false));
+                else File.AppendAllText(logPath, text, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                LogCrash("AppDomain", e.ExceptionObject);
+                if (e.IsTerminating)
+                {
+                    try { if (activeWindow != null) activeWindow.Cleanup(); } catch { }
+                }
+            };
+
             try { SetProcessDPIAware(); } catch { }
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls; } catch { }
 
@@ -4200,7 +4877,48 @@ namespace KiruyhaDraft
             {
                 if (!createdNew) return 0;
                 System.Windows.Application app = new System.Windows.Application();
-                app.Run(new MainWindow(baseDir));
+                app.DispatcherUnhandledException += delegate(object sender, DispatcherUnhandledExceptionEventArgs e)
+                {
+                    LogCrash("Dispatcher", e.Exception);
+                    e.Handled = true;
+                    if (!handlingCrash)
+                    {
+                        handlingCrash = true;
+                        try { if (activeWindow != null) activeWindow.Cleanup(); } catch { }
+                        try
+                        {
+                            string msg = e.Exception != null ? e.Exception.Message : "Неизвестная ошибка";
+                            System.Windows.MessageBox.Show(
+                                "Произошла непредвиденная ошибка. Подробности записаны в %LOCALAPPDATA%\\DotaDrafter\\crash.log.\n\n" + msg,
+                                "DotaDrafter",
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Error);
+                        }
+                        catch { }
+                        Environment.Exit(1);
+                    }
+                };
+                app.Resources.Add(typeof(System.Windows.Controls.ToolTip), Theme.CreateDarkToolTipStyle());
+                try
+                {
+                    activeWindow = new MainWindow(baseDir);
+                    app.Run(activeWindow);
+                }
+                catch (Exception ex)
+                {
+                    LogCrash("Startup", ex);
+                    try { if (activeWindow != null) activeWindow.Cleanup(); } catch { }
+                    try
+                    {
+                        System.Windows.MessageBox.Show(
+                            "Не удалось запустить DotaDrafter. Подробности записаны в %LOCALAPPDATA%\\DotaDrafter\\crash.log.\n\n" + ex.Message,
+                            "DotaDrafter",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Error);
+                    }
+                    catch { }
+                    return 1;
+                }
             }
             return 0;
         }
