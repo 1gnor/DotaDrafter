@@ -52,12 +52,21 @@ namespace KiruyhaDraft
         public static SolidColorBrush Transparent = System.Windows.Media.Brushes.Transparent;
         public static System.Windows.Media.FontFamily Mono = new System.Windows.Media.FontFamily("Consolas");
         public static System.Windows.Media.FontFamily Sans = new System.Windows.Media.FontFamily("Segoe UI");
+        public static LinearGradientBrush HeroScrim = LG(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90);
+        public static LinearGradientBrush HeroSlotScrim = LG(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(240, 10, 12, 14), 90);
 
         public static SolidColorBrush B(string hex)
         {
             SolidColorBrush b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
             b.Freeze();
             return b;
+        }
+
+        public static LinearGradientBrush LG(System.Windows.Media.Color start, System.Windows.Media.Color end, double angle)
+        {
+            LinearGradientBrush g = new LinearGradientBrush(start, end, angle);
+            g.Freeze();
+            return g;
         }
 
         public static Style CreateDarkScrollBarStyle()
@@ -79,6 +88,42 @@ namespace KiruyhaDraft
                 "</Thumb></Track.Thumb>" +
                 "</Track></Grid></ControlTemplate></Setter.Value></Setter></Style>";
             return (Style)System.Windows.Markup.XamlReader.Parse(sbXaml);
+        }
+
+        public static Style CreateDarkToolTipStyle()
+        {
+            string ttXaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ToolTip'>" +
+                "<Setter Property='Background' Value='#1C2027'/>" +
+                "<Setter Property='Foreground' Value='#EBEDF0'/>" +
+                "<Setter Property='BorderBrush' Value='#29EBEEF2'/>" +
+                "<Setter Property='BorderThickness' Value='1'/>" +
+                "<Setter Property='FontFamily' Value='Segoe UI'/>" +
+                "<Setter Property='FontSize' Value='11.5'/>" +
+                "<Setter Property='Padding' Value='10,6'/>" +
+                "<Setter Property='HasDropShadow' Value='False'/>" +
+                "<Setter Property='SnapsToDevicePixels' Value='True'/>" +
+                "<Setter Property='UseLayoutRounding' Value='True'/>" +
+                "<Setter Property='Template'><Setter.Value>" +
+                "<ControlTemplate TargetType='ToolTip'>" +
+                "<Grid Margin='4'>" +
+                "<Border Background='{TemplateBinding Background}' " +
+                "BorderBrush='{TemplateBinding BorderBrush}' " +
+                "BorderThickness='{TemplateBinding BorderThickness}' " +
+                "CornerRadius='6'>" +
+                "<Border.Effect>" +
+                "<DropShadowEffect Color='#000000' BlurRadius='8' ShadowDepth='2' Opacity='0.45'/>" +
+                "</Border.Effect>" +
+                "</Border>" +
+                "<Border CornerRadius='6' Padding='{TemplateBinding Padding}'>" +
+                "<ContentPresenter TextElement.Foreground='{TemplateBinding Foreground}' " +
+                "TextElement.FontFamily='{TemplateBinding FontFamily}' " +
+                "TextElement.FontSize='{TemplateBinding FontSize}'/>" +
+                "</Border>" +
+                "</Grid>" +
+                "</ControlTemplate></Setter.Value></Setter></Style>";
+            return (Style)System.Windows.Markup.XamlReader.Parse(ttXaml);
         }
     }
 
@@ -407,6 +452,9 @@ namespace KiruyhaDraft
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+            MainWindow.AttachFastDragHook(this);
             if (savedLeft >= -200 && savedTop >= -50)
             {
                 Left = savedLeft;
@@ -638,7 +686,7 @@ namespace KiruyhaDraft
                     {
                         VerticalAlignment = VerticalAlignment.Bottom,
                         Padding = new Thickness(1, 5, 1, 1),
-                        Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90)
+                        Background = Theme.HeroScrim
                     };
                     scrim.Child = new TextBlock { Text = h.name, FontSize = 7.5, Foreground = Theme.Text1, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
                     sg.Children.Add(scrim);
@@ -1037,6 +1085,33 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        // Suppresses redundant GDI background erases inside the client area while keeping
+        // the native Windows dark title bar (WM_NCPAINT / DWM frame) completely untouched.
+        public static void AttachFastDragHook(Window win)
+        {
+            const int WM_ERASEBKGND = 0x0014;
+
+            win.SourceInitialized += delegate
+            {
+                try
+                {
+                    IntPtr hwnd = new WindowInteropHelper(win).Handle;
+                    HwndSource src = HwndSource.FromHwnd(hwnd);
+                    if (src == null) return;
+                    src.AddHook(delegate(IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+                    {
+                        if (msg == WM_ERASEBKGND)
+                        {
+                            handled = true;
+                            return new IntPtr(1);
+                        }
+                        return IntPtr.Zero;
+                    });
+                }
+                catch { }
+            };
+        }
+
         public const string AppVersion = "1.3.1";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
@@ -1229,14 +1304,19 @@ namespace KiruyhaDraft
         private void ConfigureWindow()
         {
             Title = "DotaDrafter";
-            Width = 1420;
-            Height = 880;
-            MinWidth = 980;
-            MinHeight = 640;
+            Rect wa = SystemParameters.WorkArea;
+            double maxW = Math.Max(480, wa.Width - 16);
+            double maxH = Math.Max(360, wa.Height - 16);
+            MinWidth = Math.Min(980, maxW);
+            MinHeight = Math.Min(640, maxH);
+            Width = Math.Min(1420, maxW);
+            Height = Math.Min(880, maxH);
+            Left = wa.Left + Math.Max(0, (wa.Width - Width) / 2.0);
+            Top = wa.Top + Math.Max(0, (wa.Height - Height) / 2.0);
             Background = Theme.Bg;
             Foreground = Theme.Text1;
             FontFamily = Theme.Sans;
-            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            WindowStartupLocation = WindowStartupLocation.Manual;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
 
@@ -1254,6 +1334,7 @@ namespace KiruyhaDraft
                 }
                 catch { }
             };
+            AttachFastDragHook(this);
 
             PreviewKeyDown += OnWindowPreviewKeyDown;
             Closing += delegate
@@ -2992,7 +3073,7 @@ namespace KiruyhaDraft
                 {
                     VerticalAlignment = VerticalAlignment.Bottom,
                     Padding = new Thickness(2, 8, 2, 2),
-                    Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(235, 10, 12, 14), 90)
+                    Background = Theme.HeroScrim
                 };
                 scrim.Child = new TextBlock
                 {
@@ -3112,7 +3193,7 @@ namespace KiruyhaDraft
                     {
                         VerticalAlignment = VerticalAlignment.Bottom,
                         Padding = new Thickness(3, 12, 3, 3),
-                        Background = new LinearGradientBrush(System.Windows.Media.Color.FromArgb(0, 10, 12, 14), System.Windows.Media.Color.FromArgb(240, 10, 12, 14), 90)
+                        Background = Theme.HeroSlotScrim
                     };
                     scrim.Child = new TextBlock
                     {
@@ -4200,6 +4281,7 @@ namespace KiruyhaDraft
             {
                 if (!createdNew) return 0;
                 System.Windows.Application app = new System.Windows.Application();
+                app.Resources.Add(typeof(System.Windows.Controls.ToolTip), Theme.CreateDarkToolTipStyle());
                 app.Run(new MainWindow(baseDir));
             }
             return 0;

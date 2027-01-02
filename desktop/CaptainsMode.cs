@@ -1382,7 +1382,7 @@ namespace KiruyhaDraft
                 {
                     VerticalAlignment = VerticalAlignment.Bottom,
                     Padding = new Thickness(2, 8, 2, 2),
-                    Background = new LinearGradientBrush(Color.FromArgb(0, 10, 12, 14), Color.FromArgb(235, 10, 12, 14), 90)
+                    Background = Theme.HeroScrim
                 };
                 scrim.Child = new TextBlock { Text = h.name, FontSize = 9, Foreground = Theme.Text1, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
                 g.Children.Add(scrim);
@@ -1690,7 +1690,7 @@ namespace KiruyhaDraft
                     {
                         VerticalAlignment = VerticalAlignment.Bottom,
                         Padding = new Thickness(3, 12, 3, 3),
-                        Background = new LinearGradientBrush(Color.FromArgb(0, 10, 12, 14), Color.FromArgb(240, 10, 12, 14), 90)
+                        Background = Theme.HeroSlotScrim
                     };
                     scrim.Child = new TextBlock { Text = h.name, FontSize = 10, FontWeight = FontWeights.Medium, Foreground = Theme.Text1, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
                     g.Children.Add(scrim);
