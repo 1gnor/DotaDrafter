@@ -978,7 +978,7 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        public const string AppVersion = "1.2";
+        public const string AppVersion = "1.2.1";
         private const int ScanDurationSeconds = 130;
         private const int CmScanDurationSeconds = 360;
 

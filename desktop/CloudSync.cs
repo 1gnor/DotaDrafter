@@ -932,67 +932,13 @@ namespace KiruyhaDraft
                 };
                 body.Children.Add(statusTb);
 
-                WrapPanel row1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-                System.Windows.Controls.Button pushBtn = MakeBtn("Сохранить в облако", Theme.AccentDim, Theme.Accent, Theme.AccentBorder, delegate
-                {
-                    SetStatus("Сохранение в облако...", Theme.Text2);
-                    if (onPushNow != null) onPushNow(delegate(string err)
-                    {
-                        Dispatcher.BeginInvoke((Action)delegate
-                        {
-                            if (string.IsNullOrEmpty(err)) { Rebuild(); SetStatus("Настройки сохранены в облако.", Theme.Radiant); }
-                            else SetStatus(err, Theme.Dire);
-                        });
-                    });
-                });
-                pushBtn.Margin = new Thickness(0, 0, 8, 6);
-                pushBtn.IsEnabled = cloudReady;
-                row1.Children.Add(pushBtn);
-
-                System.Windows.Controls.Button pullBtn = MakeBtn("Загрузить из облака", Theme.Transparent, Theme.Text1, Theme.Border, delegate
-                {
-                    SetStatus("Загрузка настроек...", Theme.Text2);
-                    if (onPullNow != null) onPullNow(delegate(string err)
-                    {
-                        Dispatcher.BeginInvoke((Action)delegate
-                        {
-                            if (string.IsNullOrEmpty(err)) { Rebuild(); SetStatus("Настройки загружены из облака.", Theme.Radiant); }
-                            else SetStatus(err, Theme.Dire);
-                        });
-                    });
-                });
-                pullBtn.Margin = new Thickness(0, 0, 8, 6);
-                pullBtn.IsEnabled = cloudReady;
-                row1.Children.Add(pullBtn);
-                body.Children.Add(row1);
-
-                StackPanel row2 = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
                 System.Windows.Controls.Button logoutBtn = MakeBtn("Выйти", Theme.Transparent, Theme.Text2, Theme.Border, delegate
                 {
                     CloudSyncService.ClearSession();
                     if (onSignedOut != null) onSignedOut();
                     Rebuild();
                 });
-                row2.Children.Add(logoutBtn);
-
-                if (cloudReady)
-                {
-                    System.Windows.Controls.Button delBtn = MakeBtn("Удалить из облака", Theme.Transparent, Theme.Dire, Theme.Border, delegate
-                    {
-                        SetStatus("Удаление облачной копии...", Theme.Text2);
-                        if (onDeleteCloud != null) onDeleteCloud(delegate(string err)
-                        {
-                            Dispatcher.BeginInvoke((Action)delegate
-                            {
-                                if (string.IsNullOrEmpty(err)) SetStatus("Облачная копия настроек удалена.", Theme.Text2);
-                                else SetStatus(err, Theme.Dire);
-                            });
-                        });
-                    });
-                    delBtn.Margin = new Thickness(8, 0, 0, 0);
-                    row2.Children.Add(delBtn);
-                }
-                body.Children.Add(row2);
+                body.Children.Add(logoutBtn);
             }
         }
 
