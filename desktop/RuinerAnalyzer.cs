@@ -2221,8 +2221,55 @@ namespace KiruyhaDraft
         private static string CleanInflictorLabel(string key, string heroSlug, DraftEngine engine)
         {
             if (string.IsNullOrEmpty(key) || key == "attack") return "Атака";
+            if (key == "illusion") return "Иллюзия (атака)";
             if (key.StartsWith("item_", StringComparison.OrdinalIgnoreCase))
                 return MatchAnalyzerEngine.PrettifyItemKey(key.Substring(5), engine);
+            if (key.StartsWith("npc_dota_", StringComparison.OrdinalIgnoreCase))
+            {
+                string low = key.ToLowerInvariant();
+                if (low.Contains("brewmaster_earth")) return "Brewling (Earth)";
+                if (low.Contains("brewmaster_fire")) return "Brewling (Fire)";
+                if (low.Contains("brewmaster_storm")) return "Brewling (Storm)";
+                if (low.Contains("brewmaster_void")) return "Brewling (Void)";
+                if (low.Contains("lone_druid_bear")) return "Spirit Bear";
+                if (low.Contains("visage_familiar")) return "Familiar";
+                if (low.Contains("warlock_golem")) return "Warlock Golem";
+                if (low.Contains("warlock_minor_imp")) return "Imp (Warlock)";
+                if (low.Contains("shadow_shaman_ward") || low.Contains("shadow_shaman_mass_serpent_ward")) return "Serpent Ward";
+                if (low.Contains("witch_doctor_death_ward")) return "Death Ward";
+                if (low.Contains("venomancer_plague_ward")) return "Plague Ward";
+                if (low.Contains("lycan_wolf")) return "Lycan Wolf";
+                if (low.Contains("beastmaster_boar")) return "Boar";
+                if (low.Contains("beastmaster_hawk")) return "Hawk";
+                if (low.Contains("broodmother_spiderling")) return "Spiderling";
+                if (low.Contains("broodmother_spiderite")) return "Spiderite";
+                if (low.Contains("broodmother_spider")) return "Spiderling";
+                if (low.Contains("invoker_forged_spirit")) return "Forged Spirit";
+                if (low.Contains("eidolon")) return "Eidolon";
+                if (low.Contains("furion_treant_large") || low.Contains("furion_greater_treant")) return "Greater Treant";
+                if (low.Contains("furion_treant")) return "Treant";
+                if (low.Contains("undying_zombie")) return "Zombie";
+                if (low.Contains("clinkz_skeleton")) return "Skeleton Archer";
+                if (low.Contains("wraith_king_skeleton")) return "Skeleton";
+                if (low.Contains("pugna_nether_ward")) return "Nether Ward";
+                if (low.Contains("weaver_swarm")) return "The Swarm";
+                if (low.Contains("techies_land_mine")) return "Proximity Mine";
+                if (low.Contains("techies_remote_mine")) return "Remote Mine";
+                if (low.Contains("necronomicon_warrior")) return "Necronomicon Warrior";
+                if (low.Contains("necronomicon_archer")) return "Necronomicon Archer";
+                if (low.Contains("gyrocopter_homing_missile")) return "Homing Missile";
+                if (low.Contains("grimstroke_ink_creature")) return "Phantom";
+                if (low.Contains("rattletrap_cog")) return "Power Cog";
+                if (low.Contains("elder_titan_ancestral_spirit")) return "Astral Spirit";
+                if (low.Contains("phoenix_sun")) return "Supernova";
+                if (low.Contains("zeus_cloud")) return "Nimbus";
+                if (low.Contains("templar_assassin_psionic_trap")) return "Psionic Trap";
+                if (low.Contains("bex_cosmic_horror")) return "Cosmic Horror";
+                string stripped = Regex.Replace(low.Replace("npc_dota_neutral_", "").Replace("npc_dota_unit_", "").Replace("npc_dota_", ""), @"_?\d+$", "").Replace("_", " ").Trim();
+                if (!string.IsNullOrEmpty(stripped))
+                    return "Саммон: " + CultureInfo.InvariantCulture.TextInfo.ToTitleCase(stripped);
+                return "Саммон";
+            }
             return MatchAnalyzerEngine.PrettifyAbilityKey(key, heroSlug);
         }
 
@@ -2870,14 +2917,6 @@ namespace KiruyhaDraft
             StackPanel sp = new StackPanel();
 
             DockPanel row = new DockPanel();
-            System.Windows.Controls.Button sampleBtn = MakeFlatButton("Свежий про-матч", Theme.Transparent, Theme.Text2, Theme.Border, new Thickness(12, 8, 12, 8), new CornerRadius(8), LoadSampleProMatch);
-            sampleBtn.FontSize = 12;
-            sampleBtn.Margin = new Thickness(8, 0, 0, 0);
-            sampleBtn.MouseEnter += delegate { sampleBtn.Background = Theme.Surface2; sampleBtn.Foreground = Theme.Text1; };
-            sampleBtn.MouseLeave += delegate { sampleBtn.Background = Theme.Transparent; sampleBtn.Foreground = Theme.Text2; };
-            DockPanel.SetDock(sampleBtn, Dock.Right);
-            row.Children.Add(sampleBtn);
-
             System.Windows.Controls.Button goBtn = MakeFlatButton("Разобрать", Theme.AccentDim, Theme.Accent, Theme.AccentBorder, new Thickness(16, 8, 16, 8), new CornerRadius(8), SubmitInput);
             goBtn.FontSize = 12.5;
             goBtn.FontWeight = FontWeights.SemiBold;
@@ -3066,26 +3105,6 @@ namespace KiruyhaDraft
                 StartSmurfCheck(accountId);
             }
             else StartMatchAnalysis(matchId);
-        }
-
-        private void LoadSampleProMatch()
-        {
-            SetStatus("Ищу свежий матч на OpenDota...", Theme.Text2);
-            MatchAnalyzerEngine.FetchLatestProMatchIdAsync(delegate(long id, string err)
-            {
-                Dispatcher.BeginInvoke((Action)delegate
-                {
-                    if (id > 0)
-                    {
-                        inputBox.Text = id.ToString();
-                        StartMatchAnalysis(id);
-                    }
-                    else
-                    {
-                        SetStatus("Ошибка загрузки списка матчей: " + err, Theme.Dire);
-                    }
-                });
-            });
         }
 
         private void StartMatchAnalysis(long matchId)
@@ -3293,7 +3312,7 @@ namespace KiruyhaDraft
             }
             if (curMatch == null)
             {
-                bodyHost.Children.Add(MakeInfoCard("Нет загруженного матча", "Вставьте ID матча сверху или нажмите «Свежий про-матч», чтобы сразу посмотреть пример разбора."));
+                bodyHost.Children.Add(MakeInfoCard("Нет загруженного матча", "Вставьте ID матча сверху и нажмите «Разобрать»."));
                 return;
             }
 
@@ -4983,7 +5002,7 @@ namespace KiruyhaDraft
                         dr.Children.Add(right);
 
                         StackPanel left = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                        if (!string.IsNullOrEmpty(de.AbilityKey) && de.AbilityKey != "attack")
+                        if (!string.IsNullOrEmpty(de.AbilityKey) && de.AbilityKey != "attack" && de.AbilityKey != "illusion" && !de.AbilityKey.StartsWith("npc_dota_", StringComparison.OrdinalIgnoreCase))
                         {
                             bool isItem = de.AbilityKey.StartsWith("item_", StringComparison.OrdinalIgnoreCase);
                             string cleanKey = isItem ? de.AbilityKey.Substring(5) : de.AbilityKey;
@@ -4991,6 +5010,19 @@ namespace KiruyhaDraft
                                 ? ("https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/items/" + cleanKey + ".png")
                                 : ("https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/abilities/" + cleanKey + ".png");
                             left.Children.Add(BuildActionIconTile((isItem ? "it_" : "ab_") + cleanKey, iconUrl, de.Label, de.Hits, isItem ? 26 : 20, 20));
+                        }
+                        else if (de.AbilityKey == "illusion" || (!string.IsNullOrEmpty(de.AbilityKey) && de.AbilityKey.StartsWith("npc_dota_", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            bool isIll = de.AbilityKey == "illusion";
+                            left.Children.Add(new Border
+                            {
+                                Width = 20, Height = 20, CornerRadius = new CornerRadius(4),
+                                Background = isIll ? Theme.B("#244FC3F7") : Theme.B("#24F2C94C"),
+                                BorderBrush = isIll ? Theme.B("#554FC3F7") : Theme.B("#55F2C94C"),
+                                BorderThickness = new Thickness(1),
+                                Margin = new Thickness(0, 1, 5, 1),
+                                Child = new TextBlock { Text = isIll ? "И" : "С", FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = isIll ? Theme.B("#4FC3F7") : Theme.B("#F2C94C"), HorizontalAlignment = System.Windows.HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+                            });
                         }
                         else
                         {

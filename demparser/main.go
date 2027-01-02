@@ -74,6 +74,7 @@ type TeleportEvent struct {
 
 type Output struct {
 	OK        bool            `json:"ok"`
+	V         int             `json:"v,omitempty"`
 	Error     string          `json:"error,omitempty"`
 	Duration  int             `json:"duration"`
 	Kills     []KillRecord    `json:"kills"`
@@ -225,6 +226,77 @@ func isRealHeroEntity(e *manta.Entity) bool {
 	return true
 }
 
+var summonPrefixOwners = []struct {
+	prefix string
+	owner  string
+}{
+	{"npc_dota_brewmaster_", "npc_dota_hero_brewmaster"},
+	{"npc_dota_lone_druid_bear", "npc_dota_hero_lone_druid"},
+	{"npc_dota_visage_familiar", "npc_dota_hero_visage"},
+	{"npc_dota_warlock_golem", "npc_dota_hero_warlock"},
+	{"npc_dota_warlock_minor_imp", "npc_dota_hero_warlock"},
+	{"npc_dota_shadow_shaman_ward", "npc_dota_hero_shadow_shaman"},
+	{"npc_dota_shadow_shaman_mass_serpent_ward", "npc_dota_hero_shadow_shaman"},
+	{"npc_dota_witch_doctor_death_ward", "npc_dota_hero_witch_doctor"},
+	{"npc_dota_venomancer_plague_ward", "npc_dota_hero_venomancer"},
+	{"npc_dota_lycan_wolf", "npc_dota_hero_lycan"},
+	{"npc_dota_beastmaster_boar", "npc_dota_hero_beastmaster"},
+	{"npc_dota_beastmaster_hawk", "npc_dota_hero_beastmaster"},
+	{"npc_dota_beastmaster_raptor", "npc_dota_hero_beastmaster"},
+	{"npc_dota_broodmother_spider", "npc_dota_hero_broodmother"},
+	{"npc_dota_invoker_forged_spirit", "npc_dota_hero_invoker"},
+	{"npc_dota_eidolon", "npc_dota_hero_enigma"},
+	{"npc_dota_lesser_eidolon", "npc_dota_hero_enigma"},
+	{"npc_dota_greater_eidolon", "npc_dota_hero_enigma"},
+	{"npc_dota_dire_eidolon", "npc_dota_hero_enigma"},
+	{"npc_dota_enigma_eidolon", "npc_dota_hero_enigma"},
+	{"npc_dota_furion_treant", "npc_dota_hero_furion"},
+	{"npc_dota_unit_undying_zombie", "npc_dota_hero_undying"},
+	{"npc_dota_clinkz_skeleton", "npc_dota_hero_clinkz"},
+	{"npc_dota_wraith_king_skeleton", "npc_dota_hero_skeleton_king"},
+	{"npc_dota_pugna_nether_ward", "npc_dota_hero_pugna"},
+	{"npc_dota_weaver_swarm", "npc_dota_hero_weaver"},
+	{"npc_dota_techies_", "npc_dota_hero_techies"},
+	{"npc_dota_gyrocopter_homing_missile", "npc_dota_hero_gyrocopter"},
+	{"npc_dota_grimstroke_ink_creature", "npc_dota_hero_grimstroke"},
+	{"npc_dota_rattletrap_cog", "npc_dota_hero_rattletrap"},
+	{"npc_dota_elder_titan_ancestral_spirit", "npc_dota_hero_elder_titan"},
+	{"npc_dota_phoenix_sun", "npc_dota_hero_phoenix"},
+	{"npc_dota_lich_ice_spire", "npc_dota_hero_lich"},
+	{"npc_dota_zeus_cloud", "npc_dota_hero_zuus"},
+	{"npc_dota_tusk_frozen_sigil", "npc_dota_hero_tusk"},
+	{"npc_dota_templar_assassin_psionic_trap", "npc_dota_hero_templar_assassin"},
+	{"npc_dota_juggernaut_healing_ward", "npc_dota_hero_juggernaut"},
+	{"npc_dota_arc_warden_tempest", "npc_dota_hero_arc_warden"},
+	{"npc_dota_shadow_demon_demonic", "npc_dota_hero_shadow_demon"},
+	{"npc_dota_mars_arena_soldier", "npc_dota_hero_mars"},
+	{"npc_dota_muerta_revenant", "npc_dota_hero_muerta"},
+	{"npc_dota_ringmaster_", "npc_dota_hero_ringmaster"},
+	{"npc_dota_kez_", "npc_dota_hero_kez"},
+	{"npc_dota_earth_spirit_stone", "npc_dota_hero_earth_spirit"},
+	{"npc_dota_razor_plasma", "npc_dota_hero_razor"},
+	{"npc_dota_treant_eyes", "npc_dota_hero_treant"},
+	{"npc_dota_dark_seer_wall", "npc_dota_hero_dark_seer"},
+	{"npc_dota_bex_", "npc_dota_hero_bex"},
+}
+
+func resolveSummonOwner(attacker, damageSource string) string {
+	// Source 2 sets damage_source_name to the owning hero even for Chen-dominated enemy summons & neutral creeps!
+	if strings.HasPrefix(damageSource, "npc_dota_hero_") {
+		return damageSource
+	}
+	if attacker == "" || strings.HasPrefix(attacker, "npc_dota_hero_") {
+		return attacker
+	}
+	low := strings.ToLower(attacker)
+	for _, entry := range summonPrefixOwners {
+		if strings.HasPrefix(low, entry.prefix) {
+			return entry.owner
+		}
+	}
+	return attacker
+}
+
 func main() {
 	inPath := flag.String("in", "", "path to .dem or .dem.bz2 replay")
 	outPath := flag.String("out", "", "path to output .json")
@@ -320,6 +392,7 @@ func main() {
 
 	out := Output{
 		OK:        true,
+		V:         2,
 		Kills:     []KillRecord{},
 		Roshan:    []PointEvent{},
 		Couriers:  []PointEvent{},
@@ -452,6 +525,7 @@ func main() {
 
 		clType := m.GetType()
 		attacker := lookupCL(m.GetAttackerName())
+		damageSource := lookupCL(m.GetDamageSourceName())
 		target := lookupCL(m.GetTargetName())
 		inflictor := lookupCL(m.GetInflictorName())
 		attTeam := int(m.GetAttackerTeam())
@@ -460,12 +534,20 @@ func main() {
 		switch clType {
 		case dota.DOTA_COMBATLOG_TYPES_DOTA_COMBATLOG_DAMAGE:
 			if m.GetIsTargetHero() && !m.GetIsTargetIllusion() && m.GetValue() > 0 {
+				ownerNpc := resolveSummonOwner(attacker, damageSource)
+				isSummon := ownerNpc != attacker && strings.HasPrefix(ownerNpc, "npc_dota_hero_")
 				if inflictor == "" || inflictor == "dota_unknown" {
-					inflictor = "attack"
+					if isSummon {
+						inflictor = attacker
+					} else if m.GetIsAttackerIllusion() {
+						inflictor = "illusion"
+					} else {
+						inflictor = "attack"
+					}
 				}
 				dmgBuf = append(dmgBuf, dmgEvent{
 					t:         t,
-					attacker:  attacker,
+					attacker:  ownerNpc,
 					attTeam:   attTeam,
 					target:    target,
 					inflictor: inflictor,
@@ -486,13 +568,15 @@ func main() {
 
 		case dota.DOTA_COMBATLOG_TYPES_DOTA_COMBATLOG_ABILITY, dota.DOTA_COMBATLOG_TYPES_DOTA_COMBATLOG_ITEM:
 			isItem := clType == dota.DOTA_COMBATLOG_TYPES_DOTA_COMBATLOG_ITEM
-			if m.GetIsAttackerHero() && !m.GetIsAttackerIllusion() && inflictor != "" && inflictor != "dota_unknown" {
+			castOwner := resolveSummonOwner(attacker, damageSource)
+			isHeroOrSummon := (m.GetIsAttackerHero() && !m.GetIsAttackerIllusion()) || (castOwner != attacker && strings.HasPrefix(castOwner, "npc_dota_hero_"))
+			if isHeroOrSummon && inflictor != "" && inflictor != "dota_unknown" {
 				if strings.Contains(inflictor, "tpscroll") || strings.Contains(inflictor, "travel_boots") || strings.Contains(inflictor, "teleport") || inflictor == "wisp_relocate" || inflictor == "underlord_dark_portal" {
-					pendingTps[attacker] = pendingTp{rawT: t, key: inflictor}
+					pendingTps[castOwner] = pendingTp{rawT: t, key: inflictor}
 				}
 				castBuf = append(castBuf, castEvent{
 					t:         t,
-					attacker:  attacker,
+					attacker:  castOwner,
 					target:    target,
 					key:       inflictor,
 					isItem:    isItem,
@@ -545,8 +629,9 @@ func main() {
 				return nil
 			}
 			if m.GetIsTargetHero() && !m.GetIsTargetIllusion() && strings.HasPrefix(target, "npc_dota_hero_") {
+				killerOwner := resolveSummonOwner(attacker, damageSource)
 				kr := KillRecord{
-					Killer:     attacker,
+					Killer:     killerOwner,
 					KillerTeam: attTeam,
 					Victim:     target,
 					VictimTeam: tgtTeam,
@@ -571,7 +656,7 @@ func main() {
 					if de.attacker == target {
 						continue
 					}
-					if de.attacker == attacker {
+					if de.attacker == killerOwner {
 						key := de.inflictor + "|" + de.dmgType
 						it, ok := killerDmg[key]
 						if !ok {
@@ -610,7 +695,7 @@ func main() {
 					if ce.t < winStart || ce.t > t+0.5 {
 						continue
 					}
-					if ce.attacker == attacker && ce.target == target {
+					if ce.attacker == killerOwner && ce.target == target {
 						if ce.isItem {
 							tgtIt[ce.key]++
 						} else {
