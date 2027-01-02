@@ -83,6 +83,8 @@ namespace KiruyhaDraft
         private readonly Action onExit;
         private readonly Action onPoolChanged;
         private readonly Action<string> onToast;
+        private readonly Action onScanClick;
+        private readonly Action onResetScan;
 
         private string firstPick = "radiant";
         private string mySide = "radiant";
@@ -95,8 +97,17 @@ namespace KiruyhaDraft
         private string activePreset = "mid";
 
         private List<int> entries = new List<int>();
+        private bool hasLiveScan = false;
+        private List<int> liveRadPicks = new List<int>();
+        private List<int> liveDirePicks = new List<int>();
+        private List<int> liveRadBans = new List<int>();
+        private List<int> liveDireBans = new List<int>();
         private Dictionary<int, int> radRoles = new Dictionary<int, int>();
         private Dictionary<int, int> direRoles = new Dictionary<int, int>();
+
+        private Border cmScanBtn;
+        private Ellipse cmScanDot;
+        private TextBlock cmScanText;
 
         private int turnSecsLeft = 30;
         private int radReserveSecs = 108;
@@ -161,7 +172,9 @@ namespace KiruyhaDraft
             string initialMySide,
             Action onExit,
             Action onPoolChanged,
-            Action<string> onToast)
+            Action<string> onToast,
+            Action onScanClick,
+            Action onResetScan)
         {
             this.engine = engine;
             this.imgCache = imgCache;
@@ -171,6 +184,8 @@ namespace KiruyhaDraft
             this.onExit = onExit;
             this.onPoolChanged = onPoolChanged;
             this.onToast = onToast;
+            this.onScanClick = onScanClick;
+            this.onResetScan = onResetScan;
 
             this.imgCache.ImageLoaded += ApplyLoadedImage;
 
@@ -203,9 +218,85 @@ namespace KiruyhaDraft
             UpdateTimerUI();
         }
 
+        private List<int> GetAllTakenIds()
+        {
+            if (!hasLiveScan) return new List<int>(entries);
+            List<int> all = new List<int>();
+            all.AddRange(liveRadPicks);
+            all.AddRange(liveDirePicks);
+            all.AddRange(liveRadBans);
+            all.AddRange(liveDireBans);
+            return all;
+        }
+
+        private int[] BuildStepHeroIds()
+        {
+            int[] map = new int[Sequence.Length];
+            if (!hasLiveScan)
+            {
+                for (int i = 0; i < entries.Count && i < Sequence.Length; i++) map[i] = entries[i];
+                return map;
+            }
+            int rp = 0, dp = 0, rb = 0, db = 0;
+            for (int i = 0; i < Sequence.Length; i++)
+            {
+                string side = GetSideForStep(i);
+                if (Sequence[i].IsBan)
+                {
+                    if (side == "radiant" && rb < liveRadBans.Count) map[i] = liveRadBans[rb++];
+                    else if (side == "dire" && db < liveDireBans.Count) map[i] = liveDireBans[db++];
+                }
+                else
+                {
+                    if (side == "radiant" && rp < liveRadPicks.Count) map[i] = liveRadPicks[rp++];
+                    else if (side == "dire" && dp < liveDirePicks.Count) map[i] = liveDirePicks[dp++];
+                }
+            }
+            return map;
+        }
+
+        private int GetCurrentStepIndex()
+        {
+            if (!hasLiveScan) return entries.Count;
+            int[] map = BuildStepHeroIds();
+            for (int i = 0; i < map.Length; i++)
+            {
+                if (map[i] == 0) return i;
+            }
+            return Sequence.Length;
+        }
+
+        public void UpdateScanUI(string label, bool isScanning, string tooltip)
+        {
+            if (cmScanText == null || cmScanDot == null) return;
+            cmScanDot.Fill = isScanning ? Theme.Radiant : Theme.Text3;
+            cmScanText.Text = label;
+            if (cmScanBtn != null && !string.IsNullOrEmpty(tooltip)) cmScanBtn.ToolTip = tooltip;
+        }
+
+        public void ApplyScanResult(CmScanResult sr, bool manualSideLock)
+        {
+            if (sr == null) return;
+            hasLiveScan = true;
+            activePreset = "";
+            UpdatePresetButtons();
+            liveRadPicks = new List<int>(sr.RadPicks);
+            liveDirePicks = new List<int>(sr.DirePicks);
+            liveRadBans = new List<int>(sr.RadBans);
+            liveDireBans = new List<int>(sr.DireBans);
+            if (sr.RadRoles != null) foreach (var kv in sr.RadRoles) radRoles[kv.Key] = kv.Value;
+            if (sr.DireRoles != null) foreach (var kv in sr.DireRoles) direRoles[kv.Key] = kv.Value;
+            if (!manualSideLock && !string.IsNullOrEmpty(sr.DetectedSide))
+            {
+                mySide = sr.DetectedSide;
+                viewSide = sr.DetectedSide;
+            }
+            RenderAll();
+        }
+
         private void ToggleTimer()
         {
-            if (entries.Count >= 24)
+            if (GetCurrentStepIndex() >= 24)
             {
                 PauseTimer();
                 return;
@@ -218,7 +309,8 @@ namespace KiruyhaDraft
 
         private void OnDraftTimerTick(object sender, EventArgs e)
         {
-            if (!timerRunning || entries.Count >= 24)
+            int curIdx = GetCurrentStepIndex();
+            if (!timerRunning || curIdx >= 24)
             {
                 PauseTimer();
                 return;
@@ -229,7 +321,7 @@ namespace KiruyhaDraft
             }
             else
             {
-                string side = GetSideForStep(entries.Count);
+                string side = GetSideForStep(curIdx);
                 if (side == "radiant" && radReserveSecs > 0) radReserveSecs--;
                 else if (side == "dire" && direReserveSecs > 0) direReserveSecs--;
                 else PauseTimer();
@@ -239,7 +331,8 @@ namespace KiruyhaDraft
 
         private void ResetStepClock()
         {
-            if (entries.Count < 24) turnSecsLeft = Sequence[entries.Count].BaseSeconds;
+            int curIdx = GetCurrentStepIndex();
+            if (curIdx < 24) turnSecsLeft = Sequence[curIdx].BaseSeconds;
             else turnSecsLeft = 0;
         }
 
@@ -257,6 +350,15 @@ namespace KiruyhaDraft
             direPicks = new List<HeroData>();
             radBans = new List<HeroData>();
             direBans = new List<HeroData>();
+            if (hasLiveScan)
+            {
+                HeroData h;
+                foreach (int id in liveRadPicks) if (engine.HeroById.TryGetValue(id, out h)) radPicks.Add(h);
+                foreach (int id in liveDirePicks) if (engine.HeroById.TryGetValue(id, out h)) direPicks.Add(h);
+                foreach (int id in liveRadBans) if (engine.HeroById.TryGetValue(id, out h)) radBans.Add(h);
+                foreach (int id in liveDireBans) if (engine.HeroById.TryGetValue(id, out h)) direBans.Add(h);
+                return;
+            }
             for (int i = 0; i < entries.Count && i < Sequence.Length; i++)
             {
                 HeroData h;
@@ -278,6 +380,11 @@ namespace KiruyhaDraft
         private void ApplyPreset(string preset)
         {
             activePreset = preset;
+            hasLiveScan = false;
+            liveRadPicks.Clear();
+            liveDirePicks.Clear();
+            liveRadBans.Clear();
+            liveDireBans.Clear();
             PauseTimer();
             entries.Clear();
             radRoles.Clear();
@@ -320,32 +427,71 @@ namespace KiruyhaDraft
 
         private void AssignHeroToCurrentStep(int heroId)
         {
-            if (entries.Count >= 24)
+            int curIdx = GetCurrentStepIndex();
+            if (curIdx >= 24)
             {
                 if (onToast != null) onToast("Драфт уже завершён (24/24)");
                 return;
             }
-            if (entries.Contains(heroId))
+            if (GetAllTakenIds().Contains(heroId))
             {
                 if (onToast != null) onToast("Этот герой уже выбран или забанен");
                 return;
             }
-            entries.Add(heroId);
+            if (hasLiveScan)
+            {
+                CmStepSpec st = Sequence[curIdx];
+                string side = GetSideForStep(curIdx);
+                if (st.IsBan)
+                {
+                    if (side == "radiant" && liveRadBans.Count < 7) liveRadBans.Add(heroId);
+                    else if (side == "dire" && liveDireBans.Count < 7) liveDireBans.Add(heroId);
+                }
+                else
+                {
+                    if (side == "radiant" && liveRadPicks.Count < 5) liveRadPicks.Add(heroId);
+                    else if (side == "dire" && liveDirePicks.Count < 5) liveDirePicks.Add(heroId);
+                }
+            }
+            else
+            {
+                entries.Add(heroId);
+            }
             activePreset = "";
             UpdatePresetButtons();
             ResetStepClock();
-            if (entries.Count >= 24) PauseTimer();
+            if (GetCurrentStepIndex() >= 24) PauseTimer();
             engine.SyncMatchupsAsync(new List<int> { heroId });
             RenderAll();
         }
 
         private void UndoStep()
         {
-            if (entries.Count == 0) return;
-            int removedId = entries[entries.Count - 1];
-            entries.RemoveAt(entries.Count - 1);
-            radRoles.Remove(removedId);
-            direRoles.Remove(removedId);
+            if (hasLiveScan)
+            {
+                int[] map = BuildStepHeroIds();
+                int lastIdx = -1;
+                for (int i = map.Length - 1; i >= 0; i--)
+                {
+                    if (map[i] > 0) { lastIdx = i; break; }
+                }
+                if (lastIdx < 0) return;
+                int rid = map[lastIdx];
+                liveRadPicks.Remove(rid);
+                liveDirePicks.Remove(rid);
+                liveRadBans.Remove(rid);
+                liveDireBans.Remove(rid);
+                radRoles.Remove(rid);
+                direRoles.Remove(rid);
+            }
+            else
+            {
+                if (entries.Count == 0) return;
+                int removedId = entries[entries.Count - 1];
+                entries.RemoveAt(entries.Count - 1);
+                radRoles.Remove(removedId);
+                direRoles.Remove(removedId);
+            }
             activePreset = "";
             UpdatePresetButtons();
             ResetStepClock();
@@ -355,6 +501,11 @@ namespace KiruyhaDraft
         private void ClearDraft()
         {
             PauseTimer();
+            hasLiveScan = false;
+            liveRadPicks.Clear();
+            liveDirePicks.Clear();
+            liveRadBans.Clear();
+            liveDireBans.Clear();
             entries.Clear();
             radRoles.Clear();
             direRoles.Clear();
@@ -363,6 +514,7 @@ namespace KiruyhaDraft
             activePreset = "start";
             UpdatePresetButtons();
             ResetStepClock();
+            if (onResetScan != null) onResetScan();
             RenderAll();
             if (onToast != null) onToast("CM драфт очищен");
         }
@@ -584,6 +736,29 @@ namespace KiruyhaDraft
             }
             pWrap.Child = pSp;
             right.Children.Add(pWrap);
+
+            cmScanBtn = new Border
+            {
+                Background = Theme.Bg,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 8, 0),
+                MinWidth = 108,
+                Cursor = Cursors.Hand,
+                ToolTip = "Скан CM: 6 мин каждые 2 сек (пики + баны)"
+            };
+            StackPanel scInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            cmScanDot = new Ellipse { Width = 6, Height = 6, Fill = Theme.Text3, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+            cmScanText = new TextBlock { Text = "Скан: Ctrl+L", FontSize = 11.5, Foreground = Theme.Text2, FontFamily = Theme.Mono, VerticalAlignment = VerticalAlignment.Center };
+            scInner.Children.Add(cmScanDot);
+            scInner.Children.Add(cmScanText);
+            cmScanBtn.Child = scInner;
+            cmScanBtn.MouseLeftButtonUp += delegate { if (onScanClick != null) onScanClick(); };
+            cmScanBtn.MouseEnter += delegate { cmScanBtn.BorderBrush = Theme.BorderStrong; cmScanText.Foreground = Theme.Text1; };
+            cmScanBtn.MouseLeave += delegate { cmScanBtn.BorderBrush = Theme.Border; cmScanText.Foreground = Theme.Text2; };
+            right.Children.Add(cmScanBtn);
 
             System.Windows.Controls.Button undoBtn = MakeFlatButton("Отменить шаг", Theme.Transparent, Theme.Text2, Theme.Border, new Thickness(11, 6, 11, 6), new CornerRadius(8), UndoStep);
             undoBtn.FontSize = 12;
@@ -1060,14 +1235,15 @@ namespace KiruyhaDraft
                 timerToggleBtn.Foreground = timerRunning ? Theme.Accent : Theme.Text2;
             }
 
-            if (entries.Count >= 24)
+            int curIdx = GetCurrentStepIndex();
+            if (curIdx >= 24)
             {
                 if (turnPhaseLbl != null) turnPhaseLbl.Text = "Готово ";
                 if (turnClockText != null) { turnClockText.Text = "—"; turnClockText.Foreground = Theme.Radiant; }
                 if (turnClockBox != null) turnClockBox.BorderBrush = Theme.RadiantBorder;
                 return;
             }
-            CmStepSpec st = Sequence[entries.Count];
+            CmStepSpec st = Sequence[curIdx];
             if (turnPhaseLbl != null) turnPhaseLbl.Text = st.IsBan ? "Бан " : "Пик ";
             if (turnClockText != null)
             {
@@ -1119,16 +1295,17 @@ namespace KiruyhaDraft
         {
             string q = searchQuery.Trim().ToLowerInvariant();
             string mapAttr = attrFilter == "uni" ? "all" : attrFilter;
-            List<int> sortedTaken = entries.OrderBy(x => x).ToList();
+            int curIdx = GetCurrentStepIndex();
+            List<int> sortedTaken = GetAllTakenIds().OrderBy(x => x).ToList();
             List<int> sortedPool = myPool.OrderBy(x => x).ToList();
             string sig = mapAttr + "|" + attrFilter + "|" + q + "|" +
                          string.Join(",", sortedTaken.ConvertAll(x => x.ToString()).ToArray()) + "|" +
                          string.Join(",", sortedPool.ConvertAll(x => x.ToString()).ToArray()) + "|" +
-                         entries.Count;
+                         curIdx;
             if (sig == lastGridSig && heroGrid.Children.Count > 0) return;
             lastGridSig = sig;
 
-            if (entries.Count >= 24)
+            if (curIdx >= 24)
             {
                 pickerActionPill.Background = Theme.Bg;
                 pickerActionPill.BorderBrush = Theme.Border;
@@ -1137,8 +1314,8 @@ namespace KiruyhaDraft
             }
             else
             {
-                CmStepSpec st = Sequence[entries.Count];
-                string s = GetSideForStep(entries.Count);
+                CmStepSpec st = Sequence[curIdx];
+                string s = GetSideForStep(curIdx);
                 pickerActionText.Text = (st.IsBan ? "Бан • " : "Пик • ") + (s == "radiant" ? "Свет" : "Тьма");
                 if (st.IsBan)
                 {
@@ -1185,7 +1362,7 @@ namespace KiruyhaDraft
                     Background = Theme.Bg,
                     ClipToBounds = true,
                     Opacity = isTaken ? 0.25 : 1.0,
-                    Cursor = (isTaken || entries.Count >= 24) ? Cursors.Arrow : Cursors.Hand,
+                    Cursor = (isTaken || curIdx >= 24) ? Cursors.Arrow : Cursors.Hand,
                     ToolTip = h.name + (inPool ? " (в вашем пуле • ПКМ — убрать)" : " (ПКМ — добавить в пул)")
                 };
 
@@ -1228,7 +1405,7 @@ namespace KiruyhaDraft
 
         private List<HeroRecommendation> GetFilteredRecommendations(List<HeroData> ally, List<HeroData> enemy, Dictionary<int, int> allyRoles, int rFilter, bool isLastPick, int limit, HashSet<int> poolFilter)
         {
-            HashSet<int> banned = new HashSet<int>(entries);
+            HashSet<int> banned = new HashSet<int>(GetAllTakenIds());
             RecommendationSet raw = engine.RecommendHeroes(ally, enemy, rFilter, allyRoles, isLastPick, 50, poolFilter);
             List<HeroRecommendation> result = new List<HeroRecommendation>();
             foreach (HeroRecommendation r in raw.Good)
@@ -1281,8 +1458,10 @@ namespace KiruyhaDraft
 
         private void RenderTimeline()
         {
+            int curIdx = GetCurrentStepIndex();
+            int[] stepHeroes = BuildStepHeroIds();
             turnSummaryWrap.Children.Clear();
-            if (entries.Count >= 24)
+            if (curIdx >= 24)
             {
                 Border db = new Border { Background = Theme.RadiantDim, BorderBrush = Theme.RadiantBorder, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(5), Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(0, 0, 8, 0) };
                 db.Child = new TextBlock { Text = "Драфт завершён", FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = Theme.Radiant };
@@ -1291,9 +1470,9 @@ namespace KiruyhaDraft
             }
             else
             {
-                CmStepSpec st = Sequence[entries.Count];
-                string s = GetSideForStep(entries.Count);
-                turnSummaryWrap.Children.Add(new TextBlock { Text = string.Format("Шаг {0}/24", entries.Count + 1), FontSize = 11.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+                CmStepSpec st = Sequence[curIdx];
+                string s = GetSideForStep(curIdx);
+                turnSummaryWrap.Children.Add(new TextBlock { Text = string.Format("Шаг {0}/24", curIdx + 1), FontSize = 11.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
 
                 Border bd = new Border
                 {
@@ -1312,7 +1491,7 @@ namespace KiruyhaDraft
                     Foreground = st.IsBan ? Theme.Dire : (s == "radiant" ? Theme.Radiant : Theme.Dire)
                 };
                 turnSummaryWrap.Children.Add(bd);
-                turnSummaryWrap.Children.Add(new TextBlock { Text = (entries.Count == 23 ? "Ластпик" : ("Фаза " + st.Phase)), FontSize = 11.5, Foreground = Theme.Text2, VerticalAlignment = VerticalAlignment.Center });
+                turnSummaryWrap.Children.Add(new TextBlock { Text = (curIdx == 23 ? "Ластпик" : ("Фаза " + st.Phase)), FontSize = 11.5, Foreground = Theme.Text2, VerticalAlignment = VerticalAlignment.Center });
             }
 
             timelineGrid.Children.Clear();
@@ -1343,8 +1522,8 @@ namespace KiruyhaDraft
                     stepsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     CmStepSpec st = Sequence[i];
                     string s = GetSideForStep(i);
-                    bool isDone = i < entries.Count;
-                    bool isCur = i == entries.Count;
+                    bool isDone = stepHeroes[i] > 0;
+                    bool isCur = i == curIdx;
                     SolidColorBrush sideBrush = s == "radiant" ? Theme.Radiant : Theme.Dire;
 
                     Border cell = new Border
@@ -1362,7 +1541,7 @@ namespace KiruyhaDraft
                     if (isDone)
                     {
                         HeroData h;
-                        if (engine.HeroById.TryGetValue(entries[i], out h))
+                        if (engine.HeroById.TryGetValue(stepHeroes[i], out h))
                         {
                             cell.ToolTip = string.Format("Шаг {0}: {1} ({2}) — {3}", i + 1, st.IsBan ? "Бан" : "Пик", s == "radiant" ? "Свет" : "Тьма", h.name);
                             System.Windows.Controls.Image im = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill, Opacity = st.IsBan ? 0.35 : 1.0 };
@@ -1469,8 +1648,9 @@ namespace KiruyhaDraft
         private void RenderPickSlots(Grid container, string side, List<HeroData> list, PositionInfo posInfo)
         {
             container.Children.Clear();
-            CmStepSpec curStep = entries.Count < 24 ? Sequence[entries.Count] : null;
-            string curSide = curStep != null ? GetSideForStep(entries.Count) : "";
+            int curIdx = GetCurrentStepIndex();
+            CmStepSpec curStep = curIdx < 24 ? Sequence[curIdx] : null;
+            string curSide = curStep != null ? GetSideForStep(curIdx) : "";
             SolidColorBrush sideBorder = side == "radiant" ? Theme.RadiantBorder : Theme.DireBorder;
 
             for (int i = 0; i < 5; i++)
@@ -1554,8 +1734,9 @@ namespace KiruyhaDraft
         private void RenderBanSlots(Grid container, string side, List<HeroData> list)
         {
             container.Children.Clear();
-            CmStepSpec curStep = entries.Count < 24 ? Sequence[entries.Count] : null;
-            string curSide = curStep != null ? GetSideForStep(entries.Count) : "";
+            int curIdx = GetCurrentStepIndex();
+            CmStepSpec curStep = curIdx < 24 ? Sequence[curIdx] : null;
+            string curSide = curStep != null ? GetSideForStep(curIdx) : "";
 
             for (int i = 0; i < 7; i++)
             {
@@ -1606,7 +1787,8 @@ namespace KiruyhaDraft
         private void RenderActionBanner(List<HeroData> radPicks, List<HeroData> direPicks)
         {
             StackPanel host = new StackPanel();
-            if (entries.Count >= 24)
+            int curIdx = GetCurrentStepIndex();
+            if (curIdx >= 24)
             {
                 DockPanel doneRow = new DockPanel();
                 StackPanel lp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -1624,11 +1806,11 @@ namespace KiruyhaDraft
                 return;
             }
 
-            CmStepSpec st = Sequence[entries.Count];
-            string side = GetSideForStep(entries.Count);
+            CmStepSpec st = Sequence[curIdx];
+            string side = GetSideForStep(curIdx);
             string sideGen = side == "radiant" ? "Света" : "Тьмы";
             bool isBan = st.IsBan;
-            bool isLastPick = !isBan && (entries.Count == 23 || (side == "radiant" && radPicks.Count == 4) || (side == "dire" && direPicks.Count == 4));
+            bool isLastPick = !isBan && (curIdx == 23 || (side == "radiant" && radPicks.Count == 4) || (side == "dire" && direPicks.Count == 4));
 
             List<HeroData> ally = side == "radiant" ? radPicks : direPicks;
             List<HeroData> opp = side == "radiant" ? direPicks : radPicks;
@@ -2014,7 +2196,8 @@ namespace KiruyhaDraft
 
         private void RenderRecommendTab(List<HeroData> radPicks, List<HeroData> direPicks)
         {
-            CmStepSpec cur = entries.Count < 24 ? Sequence[entries.Count] : null;
+            int curIdx = GetCurrentStepIndex();
+            CmStepSpec cur = curIdx < 24 ? Sequence[curIdx] : null;
             bool isBanTurn = cur != null && cur.IsBan;
 
             DockPanel fRow = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
@@ -2071,7 +2254,7 @@ namespace KiruyhaDraft
             List<HeroRecommendation> list;
             if (isBanTurn)
             {
-                string banSide = GetSideForStep(entries.Count);
+                string banSide = GetSideForStep(curIdx);
                 list = GetBanRecommendations(banSide, radPicks, direPicks, roleFilter, 10);
             }
             else
@@ -2080,7 +2263,7 @@ namespace KiruyhaDraft
                 List<HeroData> opp = viewSide == "radiant" ? direPicks : radPicks;
                 Dictionary<int, int> aRoles = viewSide == "radiant" ? radRoles : direRoles;
                 HashSet<int> pf = (poolOnly && myPool.Count > 0) ? myPool : null;
-                list = GetFilteredRecommendations(ally, opp, aRoles, roleFilter, entries.Count == 23, 10, pf);
+                list = GetFilteredRecommendations(ally, opp, aRoles, roleFilter, curIdx == 23, 10, pf);
             }
 
             Grid g2 = new Grid();
@@ -2131,7 +2314,7 @@ namespace KiruyhaDraft
                 badge.Child = new TextBlock { Text = isBanTurn ? string.Format("{0:0.0}", item.Score) : ((item.Score > 0 ? "+" : "") + item.Score.ToString("0.0")), FontFamily = Theme.Mono, FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = isBanTurn ? Theme.Dire : Theme.Radiant };
                 rt.Children.Add(badge);
 
-                if (entries.Count < 24)
+                if (curIdx < 24)
                 {
                     int hid = item.Hero.id;
                     System.Windows.Controls.Button pk = MakeFlatButton(isBanTurn ? "Бан" : "+ В пик", isBanTurn ? Theme.DireDim : Theme.Surface2, isBanTurn ? Theme.Dire : Theme.Text1, isBanTurn ? Theme.DireBorder : Theme.Border, new Thickness(8, 3, 8, 3), new CornerRadius(5), delegate { AssignHeroToCurrentStep(hid); });

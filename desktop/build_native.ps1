@@ -15,6 +15,7 @@ $refs = @(
   "/r:System.dll",
   "/r:System.Core.dll",
   "/r:System.Drawing.dll",
+  "/r:System.Security.dll",
   "/r:System.Windows.Forms.dll",
   "/r:System.Web.Extensions.dll",
   "/r:System.Xaml.dll",
@@ -35,6 +36,7 @@ $sources = @(
   (Join-Path $PSScriptRoot "Scanner.cs"),
   (Join-Path $PSScriptRoot "Engine.cs"),
   (Join-Path $PSScriptRoot "Updater.cs"),
+  (Join-Path $PSScriptRoot "CloudSync.cs"),
   (Join-Path $PSScriptRoot "CaptainsMode.cs"),
   (Join-Path $PSScriptRoot "MainWindow.cs")
 )

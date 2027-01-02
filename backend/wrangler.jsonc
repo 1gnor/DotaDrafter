@@ -1,0 +1,25 @@
+{
+  "name": "dotadrafter-sync",
+  "main": "worker.js",
+  "compatibility_date": "2027-01-02",
+  "vars": {
+    "DISCORD_CLIENT_ID": "1588704362782269557"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS_KV",
+      "id": "dabf5cf2114b42e3be7b51e55d63ebaf"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

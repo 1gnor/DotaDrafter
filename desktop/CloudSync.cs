@@ -1,0 +1,1242 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+
+namespace KiruyhaDraft
+{
+    public class DiscordUserInfo
+    {
+        public string id = "";
+        public string username = "";
+        public string global_name = "";
+        public string avatar = "";
+
+        public string DisplayName
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(global_name)) return global_name;
+                if (!string.IsNullOrEmpty(username)) return username;
+                return "Discord User";
+            }
+        }
+    }
+
+    public class DiscordSession
+    {
+        public string AccessToken = "";
+        public string RefreshToken = "";
+        public long ExpiresAtUnix = 0;
+        public DiscordUserInfo User = new DiscordUserInfo();
+        public string LastSyncUtc = "";
+    }
+
+    public class CloudCalibrationData
+    {
+        public int ScreenIndex = 0;
+        public double RadX = 0.1104;
+        public double RadY = 0.0056;
+        public double RadW = 0.3146;
+        public double RadH = 0.0593;
+        public double DireX = 0.5740;
+        public double DireY = 0.0056;
+        public double DireW = 0.3146;
+        public double DireH = 0.0593;
+        public double SlotGap = 0.148;
+        public double MinConf = 0.58;
+    }
+
+    public class SyncedSettings
+    {
+        public int hotkeyMods = 0x0002;
+        public int hotkeyVk = 0x4C;
+        public string hotkeyLabel = "Ctrl+L";
+        public List<int> myPool = new List<int>();
+        public string mySide = "radiant";
+        public bool poolOnly = false;
+        public CloudCalibrationData calibration = new CloudCalibrationData();
+        public string appVersion = "";
+        public string updatedAt = "";
+    }
+
+    public class CloudLocalConfig
+    {
+        public string apiBaseUrl = "";
+    }
+
+    public static class CloudSyncService
+    {
+        public const string DiscordClientId = "1588704362782269557";
+        public const int RedirectPort = 43821;
+        public const string RedirectUri = "http://127.0.0.1:43821/callback";
+        public const string DiscordAuthorizeUrl = "https://discord.com/oauth2/authorize";
+        public const string DiscordTokenUrl = "https://discord.com/api/oauth2/token";
+        public const string DiscordMeUrl = "https://discord.com/api/v10/users/@me";
+        public const string DefaultSyncApiBaseUrl = "https://dotadrafter-sync.konokeenkokirill08.workers.dev";
+        public const string GitHubIssuesNewUrl = "https://github.com/1gnor/DotaDrafter/issues/new";
+
+        private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("DotaDrafter.DiscordSession.v1");
+        private static readonly object SessionLock = new object();
+
+        public static string GetAppDir()
+        {
+            string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DotaDrafter");
+            try { if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir); } catch { }
+            return appDir;
+        }
+
+        private static string GetSessionPath()
+        {
+            return System.IO.Path.Combine(GetAppDir(), "discord_session.dat");
+        }
+
+        public static string GetApiBaseUrl()
+        {
+            try
+            {
+                string cfgPath = System.IO.Path.Combine(GetAppDir(), "cloud.json");
+                if (File.Exists(cfgPath))
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    CloudLocalConfig cfg = js.Deserialize<CloudLocalConfig>(File.ReadAllText(cfgPath, Encoding.UTF8));
+                    if (cfg != null && !string.IsNullOrEmpty(cfg.apiBaseUrl))
+                    {
+                        string u = cfg.apiBaseUrl.Trim().TrimEnd('/');
+                        if (u.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return u;
+                    }
+                }
+            }
+            catch { }
+            return DefaultSyncApiBaseUrl.Trim().TrimEnd('/');
+        }
+
+        public static bool IsCloudApiConfigured()
+        {
+            return !string.IsNullOrEmpty(GetApiBaseUrl());
+        }
+
+        public static void EnsureTls12()
+        {
+            try
+            {
+                // SecurityProtocolType.Tls12 = 3072 (explicit cast for .NET 4.0 compatibility)
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            }
+            catch { }
+        }
+
+        private static long NowUnix()
+        {
+            return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        }
+
+        private static string Base64Url(byte[] bytes)
+        {
+            return Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        }
+
+        private static bool FixedTimeEquals(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        public static DiscordSession LoadSession()
+        {
+            lock (SessionLock)
+            {
+                try
+                {
+                    string path = GetSessionPath();
+                    if (!File.Exists(path)) return null;
+                    byte[] enc = File.ReadAllBytes(path);
+                    byte[] raw = ProtectedData.Unprotect(enc, DpapiEntropy, DataProtectionScope.CurrentUser);
+                    string json = Encoding.UTF8.GetString(raw);
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    DiscordSession s = js.Deserialize<DiscordSession>(json);
+                    if (s == null || string.IsNullOrEmpty(s.AccessToken) || s.User == null) return null;
+                    return s;
+                }
+                catch { return null; }
+            }
+        }
+
+        public static void SaveSession(DiscordSession session)
+        {
+            lock (SessionLock)
+            {
+                try
+                {
+                    if (session == null)
+                    {
+                        ClearSession();
+                        return;
+                    }
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    byte[] raw = Encoding.UTF8.GetBytes(js.Serialize(session));
+                    byte[] enc = ProtectedData.Protect(raw, DpapiEntropy, DataProtectionScope.CurrentUser);
+                    File.WriteAllBytes(GetSessionPath(), enc);
+                }
+                catch { }
+            }
+        }
+
+        public static void ClearSession()
+        {
+            lock (SessionLock)
+            {
+                try
+                {
+                    string path = GetSessionPath();
+                    if (File.Exists(path)) File.Delete(path);
+                }
+                catch { }
+            }
+        }
+
+        private static string HttpRequest(string url, string method, string body, string contentType, string bearerToken, int timeoutMs, out int statusCode)
+        {
+            EnsureTls12();
+            statusCode = 0;
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = method;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "DotaDrafter-Desktop/1.0";
+            req.Accept = "application/json";
+            if (!string.IsNullOrEmpty(bearerToken))
+            {
+                req.Headers["Authorization"] = "Bearer " + bearerToken;
+            }
+            if (!string.IsNullOrEmpty(body))
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                req.ContentType = contentType;
+                req.ContentLength = bytes.Length;
+                using (Stream st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
+            }
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream rs = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                {
+                    statusCode = (int)resp.StatusCode;
+                    return sr.ReadToEnd();
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                if (errResp != null)
+                {
+                    statusCode = (int)errResp.StatusCode;
+                    using (Stream rs = errResp.GetResponseStream())
+                    using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+                throw;
+            }
+        }
+
+        private static Dictionary<string, string> ParseQuery(string query)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(query)) return map;
+            string q = query.StartsWith("?") ? query.Substring(1) : query;
+            string[] pairs = q.Split('&');
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                if (string.IsNullOrEmpty(pairs[i])) continue;
+                int eq = pairs[i].IndexOf('=');
+                if (eq < 0) continue;
+                string k = Uri.UnescapeDataString(pairs[i].Substring(0, eq).Replace('+', ' '));
+                string v = Uri.UnescapeDataString(pairs[i].Substring(eq + 1).Replace('+', ' '));
+                map[k] = v;
+            }
+            return map;
+        }
+
+        private static void WriteHttpHtml(NetworkStream stream, string statusLine, string html)
+        {
+            byte[] body = Encoding.UTF8.GetBytes(html);
+            string hdr =
+                "HTTP/1.1 " + statusLine + "\r\n" +
+                "Content-Type: text/html; charset=utf-8\r\n" +
+                "Content-Length: " + body.Length + "\r\n" +
+                "Connection: close\r\n\r\n";
+            byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+            stream.Write(hdrBytes, 0, hdrBytes.Length);
+            stream.Write(body, 0, body.Length);
+            stream.Flush();
+        }
+
+        private static string BuildBrowserHtml(string title, string text, bool ok)
+        {
+            string accent = ok ? "#3BA55D" : "#E05252";
+            return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>DotaDrafter</title>" +
+                   "<style>body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;" +
+                   "background:#0B0E14;color:#EEF1F6;font-family:'Segoe UI',sans-serif}" +
+                   ".card{background:#121722;border:1px solid #262E3D;border-radius:12px;padding:28px 34px;max-width:420px;text-align:center}" +
+                   ".dot{width:10px;height:10px;border-radius:50%;background:" + accent + ";display:inline-block;margin-right:8px}" +
+                   "h1{font-size:18px;margin:0 0 10px;font-weight:600}p{font-size:13px;color:#9BA4B5;margin:0;line-height:1.5}</style></head>" +
+                   "<body><div class='card'><h1><span class='dot'></span>" + title + "</h1><p>" + text + "</p></div></body></html>";
+        }
+
+        public static void SignInWithDiscordAsync(ManualResetEvent cancelEvent, Action<DiscordSession, string> callback)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                TcpListener listener = null;
+                try
+                {
+                    byte[] vBytes = new byte[32];
+                    byte[] sBytes = new byte[18];
+                    using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+                    {
+                        rng.GetBytes(vBytes);
+                        rng.GetBytes(sBytes);
+                    }
+                    string verifier = Base64Url(vBytes);
+                    string state = Base64Url(sBytes);
+                    string challenge;
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        challenge = Base64Url(sha.ComputeHash(Encoding.ASCII.GetBytes(verifier)));
+                    }
+
+                    listener = new TcpListener(IPAddress.Loopback, RedirectPort);
+                    try
+                    {
+                        listener.Start(4);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (callback != null) callback(null, "Порт " + RedirectPort + " занят другой программой: " + ex.Message);
+                        return;
+                    }
+
+                    string authUrl = DiscordAuthorizeUrl +
+                                     "?response_type=code" +
+                                     "&client_id=" + Uri.EscapeDataString(DiscordClientId) +
+                                     "&scope=" + Uri.EscapeDataString("identify") +
+                                     "&redirect_uri=" + Uri.EscapeDataString(RedirectUri) +
+                                     "&state=" + Uri.EscapeDataString(state) +
+                                     "&code_challenge_method=S256" +
+                                     "&code_challenge=" + Uri.EscapeDataString(challenge);
+
+                    Process.Start(new ProcessStartInfo(authUrl) { UseShellExecute = true });
+
+                    string code = null;
+                    string oauthError = null;
+                    DateTime deadline = DateTime.UtcNow.AddSeconds(180);
+
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        if (cancelEvent != null && cancelEvent.WaitOne(0))
+                        {
+                            if (callback != null) callback(null, "Вход отменён.");
+                            return;
+                        }
+                        if (!listener.Pending())
+                        {
+                            Thread.Sleep(80);
+                            continue;
+                        }
+                        using (TcpClient client = listener.AcceptTcpClient())
+                        {
+                            client.ReceiveTimeout = 5000;
+                            client.SendTimeout = 5000;
+                            using (NetworkStream ns = client.GetStream())
+                            {
+                                byte[] buf = new byte[4096];
+                                int read = 0;
+                                try { read = ns.Read(buf, 0, buf.Length); } catch { read = 0; }
+                                if (read <= 0) continue;
+                                string reqText = Encoding.ASCII.GetString(buf, 0, read);
+                                int lineEnd = reqText.IndexOf('\n');
+                                string firstLine = lineEnd > 0 ? reqText.Substring(0, lineEnd).Trim() : reqText.Trim();
+                                string[] parts = firstLine.Split(' ');
+                                if (parts.Length < 2)
+                                {
+                                    WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Некорректный запрос.", false));
+                                    continue;
+                                }
+                                string target = parts[1];
+                                if (!target.StartsWith("/callback", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    byte[] nf = Encoding.UTF8.GetBytes("Not Found");
+                                    string h = "HTTP/1.1 404 Not Found\r\nContent-Length: " + nf.Length + "\r\nConnection: close\r\n\r\n";
+                                    byte[] hb = Encoding.ASCII.GetBytes(h);
+                                    ns.Write(hb, 0, hb.Length);
+                                    ns.Write(nf, 0, nf.Length);
+                                    continue;
+                                }
+
+                                int qIdx = target.IndexOf('?');
+                                Dictionary<string, string> q = ParseQuery(qIdx >= 0 ? target.Substring(qIdx) : "");
+                                string retState = q.ContainsKey("state") ? q["state"] : "";
+                                if (!FixedTimeEquals(retState, state))
+                                {
+                                    oauthError = "Ошибка проверки безопасности (state). Повторите вход.";
+                                    WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка безопасности", oauthError, false));
+                                    break;
+                                }
+                                if (q.ContainsKey("error"))
+                                {
+                                    oauthError = q.ContainsKey("error_description") ? q["error_description"] : q["error"];
+                                    WriteHttpHtml(ns, "200 OK", BuildBrowserHtml("Вход отменён", "Вы отменили авторизацию в Discord. Вернитесь в DotaDrafter.", false));
+                                    break;
+                                }
+                                if (q.ContainsKey("code") && !string.IsNullOrEmpty(q["code"]))
+                                {
+                                    code = q["code"];
+                                    WriteHttpHtml(ns, "200 OK", BuildBrowserHtml("Вход выполнен", "Аккаунт Discord подключён к DotaDrafter. Эту вкладку можно закрыть.", true));
+                                    break;
+                                }
+                                WriteHttpHtml(ns, "400 Bad Request", BuildBrowserHtml("Ошибка", "Discord не вернул код авторизации.", false));
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(oauthError))
+                    {
+                        if (callback != null) callback(null, oauthError);
+                        return;
+                    }
+                    if (string.IsNullOrEmpty(code))
+                    {
+                        if (callback != null) callback(null, "Время ожидания входа истекло (3 мин).");
+                        return;
+                    }
+
+                    string form =
+                        "client_id=" + Uri.EscapeDataString(DiscordClientId) +
+                        "&grant_type=authorization_code" +
+                        "&code=" + Uri.EscapeDataString(code) +
+                        "&redirect_uri=" + Uri.EscapeDataString(RedirectUri) +
+                        "&code_verifier=" + Uri.EscapeDataString(verifier);
+
+                    int stCode;
+                    string tokBody = HttpRequest(DiscordTokenUrl, "POST", form, "application/x-www-form-urlencoded", null, 15000, out stCode);
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> tok = js.Deserialize<Dictionary<string, object>>(tokBody);
+                    if (stCode < 200 || stCode >= 300 || tok == null || !tok.ContainsKey("access_token"))
+                    {
+                        string msg = "Не удалось получить токен Discord (HTTP " + stCode + "). Убедитесь, что в Discord OAuth2 включён Public Client и добавлен Redirect URI " + RedirectUri;
+                        if (callback != null) callback(null, msg);
+                        return;
+                    }
+
+                    string accessToken = Convert.ToString(tok["access_token"]);
+                    string refreshToken = tok.ContainsKey("refresh_token") ? Convert.ToString(tok["refresh_token"]) : "";
+                    long expiresIn = tok.ContainsKey("expires_in") ? Convert.ToInt64(tok["expires_in"]) : 604800;
+
+                    int meCode;
+                    string meBody = HttpRequest(DiscordMeUrl, "GET", null, null, accessToken, 12000, out meCode);
+                    if (meCode < 200 || meCode >= 300)
+                    {
+                        if (callback != null) callback(null, "Не удалось получить профиль Discord (HTTP " + meCode + ").");
+                        return;
+                    }
+                    DiscordUserInfo user = js.Deserialize<DiscordUserInfo>(meBody);
+                    if (user == null || string.IsNullOrEmpty(user.id))
+                    {
+                        if (callback != null) callback(null, "Пустой профиль Discord.");
+                        return;
+                    }
+
+                    DiscordSession session = new DiscordSession();
+                    session.AccessToken = accessToken;
+                    session.RefreshToken = refreshToken;
+                    session.ExpiresAtUnix = NowUnix() + expiresIn;
+                    session.User = user;
+                    SaveSession(session);
+                    if (callback != null) callback(session, "");
+                }
+                catch (Exception ex)
+                {
+                    if (callback != null) callback(null, ex.Message);
+                }
+                finally
+                {
+                    try { if (listener != null) listener.Stop(); } catch { }
+                }
+            });
+        }
+
+        private static bool EnsureValidAccessToken(DiscordSession session, out string err)
+        {
+            err = "";
+            if (session == null || string.IsNullOrEmpty(session.AccessToken))
+            {
+                err = "Не выполнен вход в Discord.";
+                return false;
+            }
+            if (session.ExpiresAtUnix > NowUnix() + 300) return true;
+            if (string.IsNullOrEmpty(session.RefreshToken)) return true;
+
+            try
+            {
+                string form =
+                    "client_id=" + Uri.EscapeDataString(DiscordClientId) +
+                    "&grant_type=refresh_token" +
+                    "&refresh_token=" + Uri.EscapeDataString(session.RefreshToken);
+                int code;
+                string body = HttpRequest(DiscordTokenUrl, "POST", form, "application/x-www-form-urlencoded", null, 12000, out code);
+                if (code >= 200 && code < 300)
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> tok = js.Deserialize<Dictionary<string, object>>(body);
+                    if (tok != null && tok.ContainsKey("access_token"))
+                    {
+                        session.AccessToken = Convert.ToString(tok["access_token"]);
+                        if (tok.ContainsKey("refresh_token")) session.RefreshToken = Convert.ToString(tok["refresh_token"]);
+                        long expiresIn = tok.ContainsKey("expires_in") ? Convert.ToInt64(tok["expires_in"]) : 604800;
+                        session.ExpiresAtUnix = NowUnix() + expiresIn;
+                        SaveSession(session);
+                        return true;
+                    }
+                }
+                err = "Сессия Discord истекла. Войдите заново.";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                err = "Не удалось обновить токен Discord: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static void PullSettingsAsync(DiscordSession session, Action<SyncedSettings, DiscordUserInfo, string> callback)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string api = GetApiBaseUrl();
+                if (string.IsNullOrEmpty(api))
+                {
+                    if (callback != null) callback(null, null, "Облачный сервер Cloudflare ещё не подключён.");
+                    return;
+                }
+                string err;
+                if (!EnsureValidAccessToken(session, out err))
+                {
+                    if (callback != null) callback(null, null, err);
+                    return;
+                }
+                try
+                {
+                    int code;
+                    string body = HttpRequest(api + "/v1/settings", "GET", null, null, session.AccessToken, 10000, out code);
+                    if (code == 401)
+                    {
+                        if (callback != null) callback(null, null, "Сессия Discord недействительна. Войдите заново.");
+                        return;
+                    }
+                    if (code < 200 || code >= 300)
+                    {
+                        if (callback != null) callback(null, null, "Ошибка сервера облака (HTTP " + code + ").");
+                        return;
+                    }
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
+                    SyncedSettings settings = null;
+                    DiscordUserInfo u = null;
+                    if (root != null && root.ContainsKey("user") && root["user"] != null)
+                        u = js.Deserialize<DiscordUserInfo>(js.Serialize(root["user"]));
+                    if (root != null && root.ContainsKey("settings") && root["settings"] != null)
+                        settings = js.Deserialize<SyncedSettings>(js.Serialize(root["settings"]));
+                    if (callback != null) callback(settings, u, "");
+                }
+                catch (Exception ex)
+                {
+                    if (callback != null) callback(null, null, ex.Message);
+                }
+            });
+        }
+
+        public static void PushSettingsAsync(DiscordSession session, SyncedSettings settings, Action<string, string> callback)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string api = GetApiBaseUrl();
+                if (string.IsNullOrEmpty(api))
+                {
+                    if (callback != null) callback("", "Облачный сервер Cloudflare ещё не подключён.");
+                    return;
+                }
+                string err;
+                if (!EnsureValidAccessToken(session, out err))
+                {
+                    if (callback != null) callback("", err);
+                    return;
+                }
+                try
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    string json = js.Serialize(settings);
+                    int code;
+                    string body = HttpRequest(api + "/v1/settings", "PUT", json, "application/json", session.AccessToken, 10000, out code);
+                    if (code == 401)
+                    {
+                        if (callback != null) callback("", "Сессия Discord недействительна. Войдите заново.");
+                        return;
+                    }
+                    if (code < 200 || code >= 300)
+                    {
+                        if (callback != null) callback("", "Ошибка сохранения (HTTP " + code + ").");
+                        return;
+                    }
+                    string updatedAt = DateTime.UtcNow.ToString("o");
+                    Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
+                    if (root != null && root.ContainsKey("updatedAt") && root["updatedAt"] != null)
+                        updatedAt = Convert.ToString(root["updatedAt"]);
+                    session.LastSyncUtc = updatedAt;
+                    SaveSession(session);
+                    if (callback != null) callback(updatedAt, "");
+                }
+                catch (Exception ex)
+                {
+                    if (callback != null) callback("", ex.Message);
+                }
+            });
+        }
+
+        public static void DeleteCloudSettingsAsync(DiscordSession session, Action<string> callback)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string api = GetApiBaseUrl();
+                if (string.IsNullOrEmpty(api))
+                {
+                    if (callback != null) callback("Облачный сервер Cloudflare ещё не подключён.");
+                    return;
+                }
+                string err;
+                if (!EnsureValidAccessToken(session, out err))
+                {
+                    if (callback != null) callback(err);
+                    return;
+                }
+                try
+                {
+                    int code;
+                    HttpRequest(api + "/v1/settings", "DELETE", null, null, session.AccessToken, 10000, out code);
+                    if (code >= 200 && code < 300)
+                    {
+                        if (callback != null) callback("");
+                    }
+                    else
+                    {
+                        if (callback != null) callback("Ошибка удаления (HTTP " + code + ").");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (callback != null) callback(ex.Message);
+                }
+            });
+        }
+
+        public static void SendFeedbackAsync(DiscordSession session, string category, string message, string contact, string appVersion, string mode, Action<bool, string> callback)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string api = GetApiBaseUrl();
+                if (string.IsNullOrEmpty(api))
+                {
+                    if (callback != null) callback(false, "Сервер обратной связи ещё не подключён. Можно открыть GitHub Issues ниже.");
+                    return;
+                }
+                try
+                {
+                    Dictionary<string, object> payload = new Dictionary<string, object>();
+                    payload["category"] = category;
+                    payload["message"] = message;
+                    payload["contact"] = contact ?? "";
+                    payload["appVersion"] = appVersion ?? "";
+                    payload["mode"] = mode ?? "";
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    string json = js.Serialize(payload);
+                    string token = null;
+                    if (session != null && !string.IsNullOrEmpty(session.AccessToken))
+                    {
+                        string tErr;
+                        if (EnsureValidAccessToken(session, out tErr)) token = session.AccessToken;
+                    }
+                    int code;
+                    string body = HttpRequest(api + "/v1/feedback", "POST", json, "application/json", token, 12000, out code);
+                    if (code >= 200 && code < 300)
+                    {
+                        if (callback != null) callback(true, "");
+                    }
+                    else if (code == 429)
+                    {
+                        if (callback != null) callback(false, "Слишком много отправок. Попробуйте позже.");
+                    }
+                    else
+                    {
+                        if (callback != null) callback(false, "Не удалось отправить сообщение (HTTP " + code + ").");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (callback != null) callback(false, ex.Message);
+                }
+            });
+        }
+    }
+
+    // ===== Native WPF Discord Account & Cloud Sync Dialog =====
+    public class DiscordAccountDialog : Window
+    {
+        private readonly SolidColorBrush discordBrush = new SolidColorBrush(Color.FromRgb(0x58, 0x65, 0xF2));
+        private readonly Func<DiscordSession> getSession;
+        private readonly Action<DiscordSession> onSignedIn;
+        private readonly Action onSignedOut;
+        private readonly Action<Action<string>> onPushNow;
+        private readonly Action<Action<string>> onPullNow;
+        private readonly Action<Action<string>> onDeleteCloud;
+
+        private StackPanel body;
+        private TextBlock statusTb;
+        private ManualResetEvent loginCancel;
+
+        public DiscordAccountDialog(
+            Window owner,
+            Func<DiscordSession> getSessionFn,
+            Action<DiscordSession> onSignedInFn,
+            Action onSignedOutFn,
+            Action<Action<string>> onPushNowFn,
+            Action<Action<string>> onPullNowFn,
+            Action<Action<string>> onDeleteCloudFn)
+        {
+            Owner = owner;
+            getSession = getSessionFn;
+            onSignedIn = onSignedInFn;
+            onSignedOut = onSignedOutFn;
+            onPushNow = onPushNowFn;
+            onPullNow = onPullNowFn;
+            onDeleteCloud = onDeleteCloudFn;
+
+            Title = "Аккаунт Discord — DotaDrafter";
+            Width = 456;
+            SizeToContent = SizeToContent.Height;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            Background = Theme.Bg;
+            Foreground = Theme.Text1;
+            FontFamily = Theme.Sans;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+
+            Closing += delegate
+            {
+                if (loginCancel != null) loginCancel.Set();
+            };
+
+            Border shell = new Border
+            {
+                Background = Theme.Surface1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Margin = new Thickness(12),
+                Padding = new Thickness(20)
+            };
+            body = new StackPanel();
+            shell.Child = body;
+            Content = shell;
+
+            Rebuild();
+        }
+
+        private System.Windows.Controls.Button MakeBtn(string text, Brush bg, Brush fg, Brush border, Action onClick)
+        {
+            System.Windows.Controls.Button btn = new System.Windows.Controls.Button
+            {
+                Content = text,
+                Foreground = fg,
+                FontSize = 12,
+                FontWeight = FontWeights.Medium,
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+            bd.SetValue(Border.BackgroundProperty, bg);
+            if (!object.ReferenceEquals(bg, border))
+            {
+                bd.SetValue(Border.BorderBrushProperty, border);
+                bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            }
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            bd.SetValue(Border.PaddingProperty, new Thickness(14, 8, 14, 8));
+            FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, System.Windows.HorizontalAlignment.Center);
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            bd.AppendChild(cp);
+            ControlTemplate tpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            tpl.VisualTree = bd;
+            btn.Template = tpl;
+            if (onClick != null) btn.Click += delegate { onClick(); };
+            return btn;
+        }
+
+        private void SetStatus(string msg, Brush color)
+        {
+            if (statusTb == null) return;
+            statusTb.Text = msg;
+            statusTb.Foreground = color;
+            statusTb.Visibility = string.IsNullOrEmpty(msg) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void Rebuild()
+        {
+            body.Children.Clear();
+
+            StackPanel hdr = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            hdr.Children.Add(new Ellipse { Width = 9, Height = 9, Fill = discordBrush, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
+            hdr.Children.Add(new TextBlock { Text = "Аккаунт Discord", FontSize = 16, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1 });
+            body.Children.Add(hdr);
+
+            bool cloudReady = CloudSyncService.IsCloudApiConfigured();
+            DiscordSession sess = getSession != null ? getSession() : null;
+
+            if (sess == null)
+            {
+                body.Children.Add(new TextBlock
+                {
+                    Text = "Войдите через Discord, чтобы сохранять мой пул, горячую клавишу, команду и калибровку в облаке и восстанавливать их после удаления приложения или на другом ПК.",
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = Theme.Text2,
+                    FontSize = 12.5,
+                    LineHeight = 18,
+                    Margin = new Thickness(0, 0, 0, 12)
+                });
+
+                if (!cloudReady)
+                {
+                    Border note = new Border
+                    {
+                        Background = Theme.Surface2,
+                        BorderBrush = Theme.Border,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(8),
+                        Padding = new Thickness(10, 8, 10, 8),
+                        Margin = new Thickness(0, 0, 0, 12)
+                    };
+                    note.Child = new TextBlock
+                    {
+                        Text = "Вход через Discord работает уже сейчас. Облачное хранилище включится сразу после подключения Cloudflare Worker.",
+                        TextWrapping = TextWrapping.Wrap,
+                        Foreground = Theme.Text3,
+                        FontSize = 11.5,
+                        LineHeight = 16
+                    };
+                    body.Children.Add(note);
+                }
+
+                statusTb = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 11.5,
+                    Margin = new Thickness(0, 0, 0, 10),
+                    Visibility = Visibility.Collapsed
+                };
+                body.Children.Add(statusTb);
+
+                StackPanel actions = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                System.Windows.Controls.Button loginBtn = null;
+                System.Windows.Controls.Button cancelBtn = null;
+
+                loginBtn = MakeBtn("Войти через Discord", discordBrush, Brushes.White, discordBrush, delegate
+                {
+                    if (loginCancel != null) loginCancel.Set();
+                    loginCancel = new ManualResetEvent(false);
+                    loginBtn.IsEnabled = false;
+                    cancelBtn.Visibility = Visibility.Visible;
+                    SetStatus("Открыт браузер. Подтвердите вход в Discord...", Theme.Text2);
+
+                    CloudSyncService.SignInWithDiscordAsync(loginCancel, delegate(DiscordSession s, string err)
+                    {
+                        Dispatcher.BeginInvoke((Action)delegate
+                        {
+                            loginBtn.IsEnabled = true;
+                            cancelBtn.Visibility = Visibility.Collapsed;
+                            if (s != null)
+                            {
+                                if (onSignedIn != null) onSignedIn(s);
+                                Rebuild();
+                            }
+                            else
+                            {
+                                SetStatus(err, Theme.Dire);
+                            }
+                        });
+                    });
+                });
+                actions.Children.Add(loginBtn);
+
+                cancelBtn = MakeBtn("Отмена", Theme.Transparent, Theme.Text2, Theme.Border, delegate
+                {
+                    if (loginCancel != null) loginCancel.Set();
+                });
+                cancelBtn.Margin = new Thickness(8, 0, 0, 0);
+                cancelBtn.Visibility = Visibility.Collapsed;
+                actions.Children.Add(cancelBtn);
+
+                body.Children.Add(actions);
+            }
+            else
+            {
+                Border card = new Border
+                {
+                    Background = Theme.Surface2,
+                    BorderBrush = Theme.Border,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(12),
+                    Margin = new Thickness(0, 0, 0, 12)
+                };
+                StackPanel cSp = new StackPanel();
+                cSp.Children.Add(new TextBlock { Text = sess.User.DisplayName, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1 });
+                cSp.Children.Add(new TextBlock { Text = "@" + sess.User.username, FontSize = 11.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, Margin = new Thickness(0, 2, 0, 6) });
+                string syncLine = cloudReady
+                    ? (!string.IsNullOrEmpty(sess.LastSyncUtc) ? ("Последняя синхронизация: " + FormatLocalTime(sess.LastSyncUtc)) : "Облако подключено")
+                    : "Ожидание деплоя Cloudflare Worker для облачной синхронизации";
+                cSp.Children.Add(new TextBlock { Text = syncLine, FontSize = 11.5, Foreground = cloudReady ? Theme.Radiant : Theme.Text3, TextWrapping = TextWrapping.Wrap });
+                card.Child = cSp;
+                body.Children.Add(card);
+
+                statusTb = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 11.5,
+                    Margin = new Thickness(0, 0, 0, 10),
+                    Visibility = Visibility.Collapsed
+                };
+                body.Children.Add(statusTb);
+
+                WrapPanel row1 = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+                System.Windows.Controls.Button pushBtn = MakeBtn("Сохранить в облако", Theme.AccentDim, Theme.Accent, Theme.AccentBorder, delegate
+                {
+                    SetStatus("Сохранение в облако...", Theme.Text2);
+                    if (onPushNow != null) onPushNow(delegate(string err)
+                    {
+                        Dispatcher.BeginInvoke((Action)delegate
+                        {
+                            if (string.IsNullOrEmpty(err)) { Rebuild(); SetStatus("Настройки сохранены в облако.", Theme.Radiant); }
+                            else SetStatus(err, Theme.Dire);
+                        });
+                    });
+                });
+                pushBtn.Margin = new Thickness(0, 0, 8, 6);
+                pushBtn.IsEnabled = cloudReady;
+                row1.Children.Add(pushBtn);
+
+                System.Windows.Controls.Button pullBtn = MakeBtn("Загрузить из облака", Theme.Transparent, Theme.Text1, Theme.Border, delegate
+                {
+                    SetStatus("Загрузка настроек...", Theme.Text2);
+                    if (onPullNow != null) onPullNow(delegate(string err)
+                    {
+                        Dispatcher.BeginInvoke((Action)delegate
+                        {
+                            if (string.IsNullOrEmpty(err)) { Rebuild(); SetStatus("Настройки загружены из облака.", Theme.Radiant); }
+                            else SetStatus(err, Theme.Dire);
+                        });
+                    });
+                });
+                pullBtn.Margin = new Thickness(0, 0, 8, 6);
+                pullBtn.IsEnabled = cloudReady;
+                row1.Children.Add(pullBtn);
+                body.Children.Add(row1);
+
+                StackPanel row2 = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+                System.Windows.Controls.Button logoutBtn = MakeBtn("Выйти", Theme.Transparent, Theme.Text2, Theme.Border, delegate
+                {
+                    CloudSyncService.ClearSession();
+                    if (onSignedOut != null) onSignedOut();
+                    Rebuild();
+                });
+                row2.Children.Add(logoutBtn);
+
+                if (cloudReady)
+                {
+                    System.Windows.Controls.Button delBtn = MakeBtn("Удалить из облака", Theme.Transparent, Theme.Dire, Theme.Border, delegate
+                    {
+                        SetStatus("Удаление облачной копии...", Theme.Text2);
+                        if (onDeleteCloud != null) onDeleteCloud(delegate(string err)
+                        {
+                            Dispatcher.BeginInvoke((Action)delegate
+                            {
+                                if (string.IsNullOrEmpty(err)) SetStatus("Облачная копия настроек удалена.", Theme.Text2);
+                                else SetStatus(err, Theme.Dire);
+                            });
+                        });
+                    });
+                    delBtn.Margin = new Thickness(8, 0, 0, 0);
+                    row2.Children.Add(delBtn);
+                }
+                body.Children.Add(row2);
+            }
+        }
+
+        private static string FormatLocalTime(string iso)
+        {
+            DateTime dt;
+            if (DateTime.TryParse(iso, out dt)) return dt.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
+            return iso;
+        }
+    }
+
+    // ===== Native WPF Feedback Dialog =====
+    public class FeedbackDialog : Window
+    {
+        private string selectedCategory = "bug";
+        private readonly Dictionary<string, Border> catChips = new Dictionary<string, Border>();
+        private System.Windows.Controls.TextBox messageBox;
+        private System.Windows.Controls.TextBox contactBox;
+        private System.Windows.Controls.CheckBox attachMeta;
+        private TextBlock countTb;
+        private TextBlock statusTb;
+        private System.Windows.Controls.Button sendBtn;
+
+        public FeedbackDialog(
+            Window owner,
+            Func<DiscordSession> getSessionFn,
+            string appVersion,
+            string currentMode)
+        {
+            Owner = owner;
+            Title = "Обратная связь — DotaDrafter";
+            Width = 480;
+            SizeToContent = SizeToContent.Height;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            Background = Theme.Bg;
+            Foreground = Theme.Text1;
+            FontFamily = Theme.Sans;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+
+            Border shell = new Border
+            {
+                Background = Theme.Surface1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Margin = new Thickness(12),
+                Padding = new Thickness(20)
+            };
+            StackPanel sp = new StackPanel();
+            shell.Child = sp;
+
+            sp.Children.Add(new TextBlock { Text = "Обратная связь", FontSize = 16, FontWeight = FontWeights.SemiBold, Foreground = Theme.Text1, Margin = new Thickness(0, 0, 0, 4) });
+            sp.Children.Add(new TextBlock { Text = "Напишите о баге, проблеме распознавания или идее для улучшения.", FontSize = 12, Foreground = Theme.Text2, Margin = new Thickness(0, 0, 0, 12) });
+
+            WrapPanel cats = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+            string[][] items = new string[][]
+            {
+                new string[] { "bug", "Ошибка" },
+                new string[] { "recognition", "Распознавание" },
+                new string[] { "idea", "Идея" },
+                new string[] { "other", "Другое" }
+            };
+            for (int i = 0; i < items.Length; i++)
+            {
+                string key = items[i][0];
+                string lbl = items[i][1];
+                Border chip = new Border
+                {
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(10, 5, 10, 5),
+                    Margin = new Thickness(0, 0, 6, 6),
+                    BorderThickness = new Thickness(1),
+                    Cursor = System.Windows.Input.Cursors.Hand
+                };
+                chip.Child = new TextBlock { Text = lbl, FontSize = 11.5 };
+                chip.MouseLeftButtonUp += delegate { selectedCategory = key; UpdateCatChips(); };
+                catChips[key] = chip;
+                cats.Children.Add(chip);
+            }
+            sp.Children.Add(cats);
+            UpdateCatChips();
+
+            messageBox = new System.Windows.Controls.TextBox
+            {
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Height = 124,
+                MaxLength = 2000,
+                Background = Theme.Bg,
+                Foreground = Theme.Text1,
+                CaretBrush = Theme.Text1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                FontSize = 12.5,
+                FontFamily = Theme.Sans
+            };
+            messageBox.TextChanged += delegate
+            {
+                if (countTb != null) countTb.Text = messageBox.Text.Length + " / 2000";
+            };
+            sp.Children.Add(messageBox);
+
+            countTb = new TextBlock { Text = "0 / 2000", FontSize = 10.5, FontFamily = Theme.Mono, Foreground = Theme.Text3, HorizontalAlignment = System.Windows.HorizontalAlignment.Right, Margin = new Thickness(0, 3, 0, 8) };
+            sp.Children.Add(countTb);
+
+            sp.Children.Add(new TextBlock { Text = "Контакт (необязательно: Discord, Telegram)", FontSize = 11.5, Foreground = Theme.Text3, Margin = new Thickness(0, 0, 0, 4) });
+            DiscordSession sess = getSessionFn != null ? getSessionFn() : null;
+            contactBox = new System.Windows.Controls.TextBox
+            {
+                Text = (sess != null && sess.User != null && !string.IsNullOrEmpty(sess.User.username)) ? ("@" + sess.User.username) : "",
+                MaxLength = 120,
+                Background = Theme.Bg,
+                Foreground = Theme.Text1,
+                CaretBrush = Theme.Text1,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 6, 10, 6),
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            sp.Children.Add(contactBox);
+
+            attachMeta = new System.Windows.Controls.CheckBox
+            {
+                Content = "Прикрепить версию (" + appVersion + ") и режим (" + currentMode + ")",
+                IsChecked = true,
+                Foreground = Theme.Text2,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            sp.Children.Add(attachMeta);
+
+            statusTb = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 10), Visibility = Visibility.Collapsed };
+            sp.Children.Add(statusTb);
+
+            DockPanel footer = new DockPanel();
+            System.Windows.Controls.Button ghBtn = new System.Windows.Controls.Button
+            {
+                Content = "Открыть GitHub Issues",
+                Foreground = Theme.Text3,
+                FontSize = 11.5,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            FrameworkElementFactory ghCp = new FrameworkElementFactory(typeof(ContentPresenter));
+            ControlTemplate ghTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            ghTpl.VisualTree = ghCp;
+            ghBtn.Template = ghTpl;
+            ghBtn.Click += delegate
+            {
+                try
+                {
+                    string body = Uri.EscapeDataString((messageBox.Text ?? "").Trim() + (attachMeta.IsChecked == true ? ("\n\nВерсия: " + appVersion + "\nРежим: " + currentMode) : ""));
+                    string url = CloudSyncService.GitHubIssuesNewUrl + "?title=" + Uri.EscapeDataString("[Feedback] ") + "&body=" + body;
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                }
+                catch { }
+            };
+            DockPanel.SetDock(ghBtn, Dock.Left);
+            footer.Children.Add(ghBtn);
+
+            sendBtn = new System.Windows.Controls.Button
+            {
+                Content = "Отправить",
+                Foreground = Theme.Accent,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+            };
+            FrameworkElementFactory sbd = new FrameworkElementFactory(typeof(Border));
+            sbd.SetValue(Border.BackgroundProperty, Theme.AccentDim);
+            sbd.SetValue(Border.BorderBrushProperty, Theme.AccentBorder);
+            sbd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            sbd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            sbd.SetValue(Border.PaddingProperty, new Thickness(14, 7, 14, 7));
+            FrameworkElementFactory scp = new FrameworkElementFactory(typeof(ContentPresenter));
+            sbd.AppendChild(scp);
+            ControlTemplate sTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            sTpl.VisualTree = sbd;
+            sendBtn.Template = sTpl;
+            sendBtn.Click += delegate
+            {
+                string msg = (messageBox.Text ?? "").Trim();
+                if (msg.Length < 3)
+                {
+                    statusTb.Text = "Напишите хотя бы несколько символов.";
+                    statusTb.Foreground = Theme.Dire;
+                    statusTb.Visibility = Visibility.Visible;
+                    return;
+                }
+                sendBtn.IsEnabled = false;
+                statusTb.Text = "Отправка...";
+                statusTb.Foreground = Theme.Text2;
+                statusTb.Visibility = Visibility.Visible;
+
+                DiscordSession curSess = getSessionFn != null ? getSessionFn() : null;
+                CloudSyncService.SendFeedbackAsync(
+                    curSess,
+                    selectedCategory,
+                    msg,
+                    (contactBox.Text ?? "").Trim(),
+                    attachMeta.IsChecked == true ? appVersion : "",
+                    attachMeta.IsChecked == true ? currentMode : "",
+                    delegate(bool ok, string err)
+                    {
+                        Dispatcher.BeginInvoke((Action)delegate
+                        {
+                            sendBtn.IsEnabled = true;
+                            if (ok)
+                            {
+                                messageBox.Text = "";
+                                statusTb.Text = "Спасибо! Сообщение отправлено.";
+                                statusTb.Foreground = Theme.Radiant;
+                            }
+                            else
+                            {
+                                statusTb.Text = err;
+                                statusTb.Foreground = Theme.Dire;
+                            }
+                        });
+                    });
+            };
+            DockPanel.SetDock(sendBtn, Dock.Right);
+            footer.Children.Add(sendBtn);
+            sp.Children.Add(footer);
+
+            Content = shell;
+        }
+
+        private void UpdateCatChips()
+        {
+            foreach (var kv in catChips)
+            {
+                bool active = kv.Key == selectedCategory;
+                kv.Value.Background = active ? Theme.AccentDim : Theme.Transparent;
+                kv.Value.BorderBrush = active ? Theme.AccentBorder : Theme.Border;
+                TextBlock tb = kv.Value.Child as TextBlock;
+                if (tb != null) tb.Foreground = active ? Theme.Accent : Theme.Text2;
+            }
+        }
+    }
+}

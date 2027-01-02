@@ -978,8 +978,9 @@ namespace KiruyhaDraft
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        public const string AppVersion = "1.1";
+        public const string AppVersion = "1.2";
         private const int ScanDurationSeconds = 130;
+        private const int CmScanDurationSeconds = 360;
 
         private string baseDir;
         private string calPath;
@@ -997,8 +998,10 @@ namespace KiruyhaDraft
         private DateTime scanUntilUtc = DateTime.MinValue;
         private int scanBusy = 0;
         private string lastScanSig = "";
+        private string lastCmScanSig = "";
         private string lastBoundsLabel = "";
         private SlotStabilizer stabilizer = new SlotStabilizer();
+        private CmSlotStabilizer cmStabilizer = new CmSlotStabilizer();
         private MiniOverlayWindow overlayWin;
         private bool listeningHotkey = false;
         private NotifyIcon tray;
@@ -1028,6 +1031,13 @@ namespace KiruyhaDraft
         private Border hotkeyBtn;
         private Ellipse hotkeyDot;
         private TextBlock hotkeyText;
+        private Border discordBtn;
+        private Ellipse discordDot;
+        private TextBlock discordText;
+        private System.Windows.Controls.Button feedbackBtn;
+        private DiscordSession discordSession;
+        private DispatcherTimer cloudPushTimer;
+        private string lastCloudSettingsSig = "";
         private System.Windows.Controls.Button overlayToggleBtn;
         private System.Windows.Controls.Button updateBtn;
         private ReleaseInfo pendingUpdate;
@@ -1137,6 +1147,8 @@ namespace KiruyhaDraft
             imgCache.ImageLoaded += ApplyLoadedImage;
 
             LoadState();
+            discordSession = CloudSyncService.LoadSession();
+            lastCloudSettingsSig = ComputeCloudSettingsSig();
             ConfigureWindow();
             BuildStyles();
             BuildLayout();
@@ -1145,6 +1157,10 @@ namespace KiruyhaDraft
             RenderAll();
             SyncDraftMatchups();
             CheckForAppUpdates(false);
+            if (discordSession != null && CloudSyncService.IsCloudApiConfigured())
+            {
+                PullCloudSettings(false, null);
+            }
         }
 
         private void ConfigureWindow()
@@ -1254,6 +1270,21 @@ namespace KiruyhaDraft
                 if (toastBorder != null) toastBorder.Visibility = Visibility.Collapsed;
             };
 
+            cloudPushTimer = new DispatcherTimer();
+            cloudPushTimer.Interval = TimeSpan.FromSeconds(3);
+            cloudPushTimer.Tick += delegate
+            {
+                cloudPushTimer.Stop();
+                if (discordSession != null && CloudSyncService.IsCloudApiConfigured())
+                {
+                    string sig = ComputeCloudSettingsSig();
+                    if (sig != lastCloudSettingsSig)
+                    {
+                        PushCloudSettings(false, null);
+                    }
+                }
+            };
+
             hotkeyPoller = new GlobalHotkeyPoller();
             hotkeyPoller.SetHotkey(cal.HotkeyMods, cal.HotkeyVk);
             hotkeyPoller.HotkeyPressed += delegate
@@ -1278,7 +1309,7 @@ namespace KiruyhaDraft
             {
                 Dispatcher.BeginInvoke((Action)delegate { Show(); WindowState = WindowState.Normal; Activate(); });
             });
-            cm.MenuItems.Add("Запустить скан на 2 мин 10 сек", delegate
+            cm.MenuItems.Add("Запустить скан (All Pick 2:10 / CM 6:00)", delegate
             {
                 Dispatcher.BeginInvoke((Action)delegate { StartTimedScan(); });
             });
@@ -1303,6 +1334,7 @@ namespace KiruyhaDraft
             try { if (cmView != null) { cmView.DisposeTimers(); cmView = null; } } catch { }
             try { if (overlayWin != null) { overlayWin.Close(); overlayWin = null; } } catch { }
             try { if (scanTimer != null) scanTimer.Stop(); } catch { }
+            try { if (cloudPushTimer != null) cloudPushTimer.Stop(); } catch { }
             try { if (hotkeyPoller != null) hotkeyPoller.Dispose(); } catch { }
             try { if (tray != null) { tray.Visible = false; tray.Dispose(); } } catch { }
             if (!forceExit) { /* allow full exit on window close */ }
@@ -1431,13 +1463,23 @@ namespace KiruyhaDraft
         {
             // Ignore hotkey while a scan session is already running (do not reset the timer)
             if (GetRemainingSeconds() > 0) return;
-            if (radiantIds.Count == 0 && direIds.Count == 0) stabilizer.Reset();
-            scanUntilUtc = DateTime.UtcNow.AddSeconds(ScanDurationSeconds);
+            bool isCm = cmDemoActive;
+            int duration = isCm ? CmScanDurationSeconds : ScanDurationSeconds;
+            if (!isCm && radiantIds.Count == 0 && direIds.Count == 0) stabilizer.Reset();
+            scanUntilUtc = DateTime.UtcNow.AddSeconds(duration);
             scanTimer.Stop();
             scanTimer.Start();
             UpdateHotkeyButtonUI();
-            if (tray != null) tray.Text = "DotaDrafter — сканирование (2:10)";
-            ShowToast("Сканирование запущено на 2 мин 10 сек (раз в 2 сек)");
+            if (isCm)
+            {
+                if (tray != null) tray.Text = "DotaDrafter — скан CM (6:00)";
+                ShowToast("Скан Captains Mode запущен на 6 мин (пики и баны, раз в 2 сек)");
+            }
+            else
+            {
+                if (tray != null) tray.Text = "DotaDrafter — сканирование (2:10)";
+                ShowToast("Сканирование запущено на 2 мин 10 сек (раз в 2 сек)");
+            }
             TriggerScanAsync();
         }
 
@@ -1446,10 +1488,32 @@ namespace KiruyhaDraft
             if (matcher.Count == 0) return;
             if (Interlocked.CompareExchange(ref scanBusy, 1, 0) != 0) return;
             CalibrationConfig cSnap = cal;
+            bool isCm = cmDemoActive;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
+                    if (isCm)
+                    {
+                        CmScanResult csr = RunCmScanCore(cSnap);
+                        int totalFound = csr != null ? (csr.RadPicks.Count + csr.DirePicks.Count + csr.RadBans.Count + csr.DireBans.Count) : 0;
+                        if (csr != null && (totalFound > 0 || !string.IsNullOrEmpty(csr.DetectedSide)) && csr.Signature != lastCmScanSig)
+                        {
+                            lastCmScanSig = csr.Signature;
+                            Dispatcher.BeginInvoke((Action)delegate
+                            {
+                                if (cmView != null) cmView.ApplyScanResult(csr, manualSideLock);
+                                List<int> allIds = new List<int>();
+                                allIds.AddRange(csr.RadPicks);
+                                allIds.AddRange(csr.DirePicks);
+                                if (allIds.Count > 0) engine.SyncMatchupsAsync(allIds);
+                                ShowToast(string.Format("CM скан: Свет {0}/5 (баны {1}/7) • Тьма {2}/5 (баны {3}/7)",
+                                    csr.RadPicks.Count, csr.RadBans.Count, csr.DirePicks.Count, csr.DireBans.Count));
+                            });
+                        }
+                        return;
+                    }
+
                     ScanResult sr = RunScanCore(cSnap);
                     if (sr != null && ((sr.RadiantIds.Count + sr.DireIds.Count > 0) || !string.IsNullOrEmpty(sr.DetectedSide)) && sr.Signature != lastScanSig)
                     {
@@ -1558,6 +1622,99 @@ namespace KiruyhaDraft
             return stabilizer.BuildStableResult(bLabel);
         }
 
+        private CmScanResult RunCmScanCore(CalibrationConfig cSnap)
+        {
+            CaptureBoundsInfo bi = DotaWindowHelper.GetCaptureBounds(cSnap);
+            string bLabel = string.Format("{0} ({1}×{2})", bi.Source == "dota2" ? "окно Dota 2" : "экран", bi.Rect.Width, bi.Rect.Height);
+
+            HashSet<int> usedTop = new HashSet<int>();
+            int[] topHero = new int[10];
+            double[] topConf = new double[10];
+            int[] ocr = new int[10];
+            string detectedSide = "";
+
+            // 1. Top bar picks + OCR roles + local team detection (same proven path as All Pick)
+            using (Bitmap rStrip = ScreenCapture.CaptureTeamRegion(cSnap, bi, true, 0.0, 1.0))
+            using (Bitmap dStrip = ScreenCapture.CaptureTeamRegion(cSnap, bi, false, 0.0, 1.0))
+            {
+                Bitmap[] rSlots = ScreenCapture.SplitFiveSlots(rStrip, cSnap.SlotGap);
+                Bitmap[] dSlots = ScreenCapture.SplitFiveSlots(dStrip, cSnap.SlotGap);
+                for (int i = 0; i < 5; i++)
+                {
+                    SlotMatch m = matcher.MatchSlot(rSlots[i], usedTop, cSnap.MinConf);
+                    if (m.HeroId > 0) { usedTop.Add(m.HeroId); topHero[i] = m.HeroId; topConf[i] = m.Confidence; }
+                    rSlots[i].Dispose();
+                }
+                for (int i = 0; i < 5; i++)
+                {
+                    SlotMatch m = matcher.MatchSlot(dSlots[i], usedTop, cSnap.MinConf);
+                    if (m.HeroId > 0) { usedTop.Add(m.HeroId); topHero[5 + i] = m.HeroId; topConf[5 + i] = m.Confidence; }
+                    dSlots[i].Dispose();
+                }
+            }
+
+            if (usedTop.Count > 0 || bi.Source == "dota2")
+            {
+                Bitmap[] roleStrips = new Bitmap[10];
+                try
+                {
+                    using (Bitmap rr = ScreenCapture.CaptureTeamRegion(cSnap, bi, true, 1.0, 1.05))
+                    using (Bitmap dr = ScreenCapture.CaptureTeamRegion(cSnap, bi, false, 1.0, 1.05))
+                    {
+                        Bitmap[] rRS = ScreenCapture.SplitFiveSlots(rr, cSnap.SlotGap);
+                        Bitmap[] dRS = ScreenCapture.SplitFiveSlots(dr, cSnap.SlotGap);
+                        for (int i = 0; i < 5; i++) roleStrips[i] = rRS[i];
+                        for (int i = 0; i < 5; i++) roleStrips[5 + i] = dRS[i];
+                    }
+                    int localSlot;
+                    detectedSide = LocalPlayerTeamDetector.DetectSide(roleStrips, out localSlot);
+                    ocr = RoleOcrReader.ReadRolesFromStrips(roleStrips);
+                }
+                catch { }
+                finally
+                {
+                    for (int i = 0; i < 10; i++) if (roleStrips[i] != null) roleStrips[i].Dispose();
+                }
+            }
+
+            Dictionary<int, int> rRoles = new Dictionary<int, int>();
+            Dictionary<int, int> dRoles = new Dictionary<int, int>();
+            cmStabilizer.UpdateDetectedSide(detectedSide);
+            for (int i = 0; i < 5; i++)
+            {
+                if (topHero[i] > 0)
+                {
+                    cmStabilizer.UpdateHero("rp", topHero[i], topConf[i], 5, 66.0);
+                    if (ocr[i] >= 1 && ocr[i] <= 5) rRoles[topHero[i]] = ocr[i];
+                }
+            }
+            for (int i = 5; i < 10; i++)
+            {
+                if (topHero[i] > 0)
+                {
+                    cmStabilizer.UpdateHero("dp", topHero[i], topConf[i], 5, 66.0);
+                    if (ocr[i] >= 1 && ocr[i] <= 5) dRoles[topHero[i]] = ocr[i];
+                }
+            }
+
+            // 2. Vertical #CaptainsModePicksBans panel (10 picks + 14 desaturated/red-X bans)
+            try
+            {
+                using (Bitmap panel = CaptainsModeScanner.CapturePanel(bi))
+                {
+                    CmPanelRawResult raw = CaptainsModeScanner.ScanPanel(panel, matcher, usedTop, cSnap.MinConf, 0.62);
+                    foreach (SlotMatch m in raw.RadPicks) cmStabilizer.UpdateHero("rp", m.HeroId, m.Confidence, 5, 68.0);
+                    foreach (SlotMatch m in raw.DirePicks) cmStabilizer.UpdateHero("dp", m.HeroId, m.Confidence, 5, 68.0);
+                    foreach (SlotMatch m in raw.RadBans) cmStabilizer.UpdateHero("rb", m.HeroId, m.Confidence, 7, 72.0);
+                    foreach (SlotMatch m in raw.DireBans) cmStabilizer.UpdateHero("db", m.HeroId, m.Confidence, 7, 72.0);
+                }
+            }
+            catch { }
+
+            lastBoundsLabel = bLabel;
+            return cmStabilizer.BuildStableResult(bLabel, rRoles, dRoles);
+        }
+
         private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
         {
             if (!listeningHotkey) return;
@@ -1604,6 +1761,7 @@ namespace KiruyhaDraft
             cal.HotkeyLabel = label;
             cal.Save(calPath);
             UpdateHotkeyButtonUI();
+            ScheduleCloudPush();
             ShowToast("Клавиша сохранена: " + label);
         }
 
@@ -1636,6 +1794,13 @@ namespace KiruyhaDraft
                 hotkeyDot.Fill = Theme.Text3;
                 hotkeyText.Text = "Скан: " + cal.HotkeyLabel;
             }
+            if (cmView != null)
+            {
+                string cmLbl = rem > 0 ? string.Format("Скан: {0}:{1:D2}", rem / 60, rem % 60) : ("Скан: " + cal.HotkeyLabel);
+                string cmTip = "Клик или " + cal.HotkeyLabel + " — скан CM на 6 мин (пики и баны)" +
+                               (!string.IsNullOrEmpty(lastBoundsLabel) ? (" • " + lastBoundsLabel) : "");
+                cmView.UpdateScanUI(cmLbl, rem > 0, cmTip);
+            }
         }
 
         // ===== Persistence =====
@@ -1663,6 +1828,11 @@ namespace KiruyhaDraft
 
         private void SaveState()
         {
+            SaveState(true);
+        }
+
+        private void SaveState(bool syncCloud)
+        {
             try
             {
                 SavedState st = new SavedState();
@@ -1678,6 +1848,216 @@ namespace KiruyhaDraft
                 File.WriteAllText(statePath, js.Serialize(st), new UTF8Encoding(false));
             }
             catch { }
+            if (syncCloud) ScheduleCloudPush();
+        }
+
+        // ===== Discord Account & Cloud Sync =====
+        private SyncedSettings BuildSyncedSettings()
+        {
+            SyncedSettings s = new SyncedSettings();
+            s.hotkeyMods = cal.HotkeyMods;
+            s.hotkeyVk = cal.HotkeyVk;
+            s.hotkeyLabel = cal.HotkeyLabel;
+            s.myPool = myPool.OrderBy(x => x).ToList();
+            s.mySide = (mySide == "dire") ? "dire" : "radiant";
+            s.poolOnly = poolOnly;
+            s.appVersion = AppVersion;
+            s.calibration = new CloudCalibrationData
+            {
+                ScreenIndex = cal.ScreenIndex,
+                RadX = cal.RadX,
+                RadY = cal.RadY,
+                RadW = cal.RadW,
+                RadH = cal.RadH,
+                DireX = cal.DireX,
+                DireY = cal.DireY,
+                DireW = cal.DireW,
+                DireH = cal.DireH,
+                SlotGap = cal.SlotGap,
+                MinConf = cal.MinConf
+            };
+            return s;
+        }
+
+        private string ComputeCloudSettingsSig()
+        {
+            try
+            {
+                SyncedSettings s = BuildSyncedSettings();
+                s.appVersion = "";
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                return js.Serialize(s);
+            }
+            catch { return ""; }
+        }
+
+        private void ScheduleCloudPush()
+        {
+            if (discordSession == null || !CloudSyncService.IsCloudApiConfigured() || cloudPushTimer == null) return;
+            if (ComputeCloudSettingsSig() == lastCloudSettingsSig) return;
+            cloudPushTimer.Stop();
+            cloudPushTimer.Start();
+        }
+
+        private void ApplyCloudSettings(SyncedSettings s)
+        {
+            if (s == null) return;
+            if (s.hotkeyVk > 0)
+            {
+                cal.HotkeyMods = s.hotkeyMods;
+                cal.HotkeyVk = s.hotkeyVk;
+                cal.HotkeyLabel = string.IsNullOrEmpty(s.hotkeyLabel) ? "Ctrl+L" : s.hotkeyLabel;
+                if (hotkeyPoller != null) hotkeyPoller.SetHotkey(cal.HotkeyMods, cal.HotkeyVk);
+            }
+            if (s.calibration != null && s.calibration.RadW >= 0.05 && s.calibration.RadW <= 0.6 && s.calibration.DireW >= 0.05 && s.calibration.DireW <= 0.6)
+            {
+                cal.ScreenIndex = s.calibration.ScreenIndex;
+                cal.RadX = s.calibration.RadX;
+                cal.RadY = s.calibration.RadY;
+                cal.RadW = s.calibration.RadW;
+                cal.RadH = s.calibration.RadH;
+                cal.DireX = s.calibration.DireX;
+                cal.DireY = s.calibration.DireY;
+                cal.DireW = s.calibration.DireW;
+                cal.DireH = s.calibration.DireH;
+                cal.SlotGap = s.calibration.SlotGap;
+                cal.MinConf = s.calibration.MinConf;
+            }
+            cal.Save(calPath);
+
+            if (s.myPool != null)
+            {
+                myPool = new HashSet<int>(s.myPool.Where(id => engine.HeroById.ContainsKey(id)));
+            }
+            if (s.mySide == "radiant" || s.mySide == "dire") mySide = s.mySide;
+            poolOnly = s.poolOnly && myPool.Count > 0;
+            SaveState(false);
+
+            lastCloudSettingsSig = ComputeCloudSettingsSig();
+            UpdateHotkeyButtonUI();
+            RenderHeroGrid();
+            RefreshAnalysisAndArena();
+        }
+
+        private void PushCloudSettings(bool notifyUser, Action<string> onDone)
+        {
+            if (discordSession == null)
+            {
+                if (onDone != null) onDone("Не выполнен вход в Discord.");
+                return;
+            }
+            SyncedSettings snap = BuildSyncedSettings();
+            string snapSig = ComputeCloudSettingsSig();
+            CloudSyncService.PushSettingsAsync(discordSession, snap, delegate(string updatedAt, string err)
+            {
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    if (string.IsNullOrEmpty(err))
+                    {
+                        lastCloudSettingsSig = snapSig;
+                        if (notifyUser) ShowToast("Настройки сохранены в облако");
+                    }
+                    else if (notifyUser)
+                    {
+                        ShowToast("Ошибка облака: " + err);
+                    }
+                    if (onDone != null) onDone(err);
+                });
+            });
+        }
+
+        private void PullCloudSettings(bool pushIfEmpty, Action<string> onDone)
+        {
+            if (discordSession == null)
+            {
+                if (onDone != null) onDone("Не выполнен вход в Discord.");
+                return;
+            }
+            CloudSyncService.PullSettingsAsync(discordSession, delegate(SyncedSettings s, DiscordUserInfo u, string err)
+            {
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    if (string.IsNullOrEmpty(err))
+                    {
+                        if (u != null && discordSession != null)
+                        {
+                            discordSession.User = u;
+                            if (s != null && !string.IsNullOrEmpty(s.updatedAt)) discordSession.LastSyncUtc = s.updatedAt;
+                            CloudSyncService.SaveSession(discordSession);
+                            UpdateDiscordButtonUI();
+                        }
+                        if (s != null)
+                        {
+                            ApplyCloudSettings(s);
+                            ShowToast("Настройки загружены из облака");
+                        }
+                        else if (pushIfEmpty)
+                        {
+                            PushCloudSettings(false, null);
+                        }
+                    }
+                    if (onDone != null) onDone(err);
+                });
+            });
+        }
+
+        private void UpdateDiscordButtonUI()
+        {
+            if (discordText == null || discordDot == null) return;
+            if (discordSession != null && discordSession.User != null)
+            {
+                string name = discordSession.User.DisplayName;
+                if (name.Length > 12) name = name.Substring(0, 11) + "…";
+                discordText.Text = name;
+                discordDot.Fill = CloudSyncService.IsCloudApiConfigured() ? Theme.Radiant : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x58, 0x65, 0xF2));
+                if (discordBtn != null)
+                    discordBtn.ToolTip = "Discord: @" + discordSession.User.username + (CloudSyncService.IsCloudApiConfigured() ? " • облако подключено" : " • ожидание Cloudflare Worker");
+            }
+            else
+            {
+                discordText.Text = "Discord";
+                discordDot.Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x58, 0x65, 0xF2));
+                if (discordBtn != null)
+                    discordBtn.ToolTip = "Войти через Discord для сохранения настроек в облаке";
+            }
+        }
+
+        private void OpenDiscordDialog()
+        {
+            DiscordAccountDialog dlg = new DiscordAccountDialog(
+                this,
+                delegate { return discordSession; },
+                delegate(DiscordSession s)
+                {
+                    discordSession = s;
+                    UpdateDiscordButtonUI();
+                    ShowToast("Вход выполнен: " + s.User.DisplayName);
+                    if (CloudSyncService.IsCloudApiConfigured())
+                    {
+                        PullCloudSettings(true, null);
+                    }
+                },
+                delegate
+                {
+                    discordSession = null;
+                    UpdateDiscordButtonUI();
+                    ShowToast("Вы вышли из аккаунта Discord");
+                },
+                delegate(Action<string> cb) { PushCloudSettings(false, cb); },
+                delegate(Action<string> cb) { PullCloudSettings(false, cb); },
+                delegate(Action<string> cb)
+                {
+                    if (discordSession == null) { cb("Не выполнен вход."); return; }
+                    CloudSyncService.DeleteCloudSettingsAsync(discordSession, cb);
+                });
+            dlg.ShowDialog();
+        }
+
+        private void OpenFeedbackDialog()
+        {
+            string mode = cmDemoActive ? "Captains Mode" : "All Pick";
+            FeedbackDialog dlg = new FeedbackDialog(this, delegate { return discordSession; }, AppVersion, mode);
+            dlg.ShowDialog();
         }
 
         // ===== Helpers =====
@@ -1844,10 +2224,13 @@ namespace KiruyhaDraft
                         mySide,
                         delegate { ToggleCaptainsModeDemo(false); },
                         delegate { SaveState(); RenderHeroGrid(); RefreshAnalysisAndArena(); },
-                        delegate(string msg) { ShowToast(msg); });
+                        delegate(string msg) { ShowToast(msg); },
+                        delegate { StartTimedScan(); },
+                        delegate { cmStabilizer.Reset(); lastCmScanSig = ""; });
                     int toastIdx = rootGrid.Children.IndexOf(toastBorder);
                     if (toastIdx >= 0) rootGrid.Children.Insert(toastIdx, cmView);
                     else rootGrid.Children.Add(cmView);
+                    UpdateHotkeyButtonUI();
                 }
                 pageScroll.Visibility = Visibility.Collapsed;
                 cmView.SetVisible(true);
@@ -2007,6 +2390,36 @@ namespace KiruyhaDraft
             overlayToggleBtn.Margin = new Thickness(0, 0, 8, 0);
             overlayToggleBtn.ToolTip = "Компактное окно поверх Dota 2 (герои, контрпики и сводка драфта)";
             ctrls.Children.Add(overlayToggleBtn);
+
+            discordBtn = new Border
+            {
+                Background = Theme.Transparent,
+                BorderBrush = Theme.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 8, 0),
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            StackPanel dcInner = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            discordDot = new Ellipse { Width = 6, Height = 6, Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x58, 0x65, 0xF2)), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+            discordText = new TextBlock { FontSize = 12, Foreground = Theme.Text2, VerticalAlignment = VerticalAlignment.Center };
+            dcInner.Children.Add(discordDot);
+            dcInner.Children.Add(discordText);
+            discordBtn.Child = dcInner;
+            discordBtn.MouseLeftButtonUp += delegate { OpenDiscordDialog(); };
+            discordBtn.MouseEnter += delegate { discordBtn.Background = Theme.Surface2; discordBtn.BorderBrush = Theme.BorderStrong; discordText.Foreground = Theme.Text1; };
+            discordBtn.MouseLeave += delegate { discordBtn.Background = Theme.Transparent; discordBtn.BorderBrush = Theme.Border; discordText.Foreground = Theme.Text2; };
+            ctrls.Children.Add(discordBtn);
+            UpdateDiscordButtonUI();
+
+            feedbackBtn = MakeFlatButton("Отзыв", Theme.Transparent, Theme.Text2, Theme.Border, new Thickness(10, 6, 10, 6), new CornerRadius(8), OpenFeedbackDialog);
+            feedbackBtn.FontSize = 12;
+            feedbackBtn.Margin = new Thickness(0, 0, 8, 0);
+            feedbackBtn.ToolTip = "Отправить замечание, ошибку или просьбу";
+            feedbackBtn.MouseEnter += delegate { feedbackBtn.Background = Theme.Surface2; feedbackBtn.Foreground = Theme.Text1; };
+            feedbackBtn.MouseLeave += delegate { feedbackBtn.Background = Theme.Transparent; feedbackBtn.Foreground = Theme.Text2; };
+            ctrls.Children.Add(feedbackBtn);
 
             System.Windows.Controls.Button clearBtn = MakeFlatButton("Очистить", Theme.Transparent, Theme.Text2, Theme.Border, new Thickness(12, 6, 12, 6), new CornerRadius(8), ClearDraft);
             clearBtn.FontSize = 12;

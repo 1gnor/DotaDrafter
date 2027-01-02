@@ -129,6 +129,8 @@ namespace KiruyhaDraft
         public HeroData Hero;
         public float[] FullVec;
         public float[] CropVec;
+        public float[] GrayFullVec;
+        public float[] GrayCropVec;
         public bool IsAlt;
     }
 
@@ -271,8 +273,86 @@ namespace KiruyhaDraft
             entry.Hero = h;
             entry.FullVec = ExtractNormalizedVector(bmp, 0.0);
             entry.CropVec = ExtractNormalizedVector(bmp, 0.08);
+            entry.GrayFullVec = ExtractNormalizedGrayVector(bmp, 0.0, false);
+            entry.GrayCropVec = ExtractNormalizedGrayVector(bmp, 0.08, false);
             entry.IsAlt = isAlt;
             return entry;
+        }
+
+        private static float[] ExtractNormalizedGrayVector(Bitmap src, double cropFraction, bool maskRedX)
+        {
+            int sx = (int)(src.Width * cropFraction);
+            int sy = (int)(src.Height * cropFraction);
+            int sw = Math.Max(4, src.Width - sx * 2);
+            int sh = Math.Max(4, src.Height - sy * 2);
+
+            Bitmap scaled = new Bitmap(VecW, VecH, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(scaled))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.DrawImage(src, new Rectangle(0, 0, VecW, VecH), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
+            }
+
+            int len = VecW * VecH;
+            float[] vec = new float[len];
+            float[] weights = new float[len];
+            double wSum = 0;
+            double wTotal = 0;
+
+            BitmapData bd = scaled.LockBits(new Rectangle(0, 0, VecW, VecH), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                byte[] buf = new byte[bd.Stride * VecH];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                int idx = 0;
+                for (int y = 0; y < VecH; y++)
+                {
+                    int row = y * bd.Stride;
+                    for (int x = 0; x < VecW; x++)
+                    {
+                        float b = buf[row + x * 3 + 0];
+                        float g = buf[row + x * 3 + 1];
+                        float r = buf[row + x * 3 + 2];
+
+                        float wt = 1f;
+                        if (y == 0 || y == VecH - 1 || x == 0 || x == VecW - 1) wt = 0.35f;
+                        // Mask Valve's red BanX (#c00) overlay on locked CM ban icons
+                        if (maskRedX && r > g + 26f && r > b + 26f && r > 60f) wt = 0f;
+
+                        float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+                        vec[idx] = lum;
+                        weights[idx] = wt;
+                        wSum += lum * wt;
+                        wTotal += wt;
+                        idx++;
+                    }
+                }
+            }
+            finally
+            {
+                scaled.UnlockBits(bd);
+                scaled.Dispose();
+            }
+
+            float mean = wTotal > 1e-4 ? (float)(wSum / wTotal) : 0f;
+            double sq = 0;
+            for (int i = 0; i < len; i++)
+            {
+                float d = (vec[i] - mean) * weights[i];
+                vec[i] = d;
+                sq += d * d;
+            }
+            double norm = Math.Sqrt(sq);
+            if (norm > 1e-4)
+            {
+                float inv = (float)(1.0 / norm);
+                for (int i = 0; i < len; i++) vec[i] *= inv;
+            }
+            else
+            {
+                for (int i = 0; i < len; i++) vec[i] = 0;
+            }
+            return vec;
         }
 
         private static float[] ExtractNormalizedVector(Bitmap src, double cropFraction)
@@ -435,59 +515,123 @@ namespace KiruyhaDraft
 
         public SlotMatch MatchSlot(Bitmap rawSlotBmp, HashSet<int> alreadyUsed, double minScore)
         {
-            SlotMatch result = new SlotMatch();
             using (Bitmap slotBmp = AutoTrimChrome(rawSlotBmp))
             {
-                if (ComputeVariance(slotBmp) < 160.0) return result;
-
-                float[] qFull = ExtractNormalizedVector(slotBmp, 0.0);
-                float[] qCrop = ExtractNormalizedVector(slotBmp, 0.06);
-
-                List<TemplateEntry> snap;
-                lock (lk) { snap = Templates; }
-
-                double best = -1, secondDistinct = -1;
-                HeroData bestHero = null;
-                Dictionary<int, double> bestPerHero = new Dictionary<int, double>();
-
-                foreach (TemplateEntry te in snap)
-                {
-                    if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
-                    double s1 = Dot(qFull, te.FullVec);
-                    double s2 = Dot(qCrop, te.CropVec);
-                    double s3 = Dot(qFull, te.CropVec);
-                    double s4 = Dot(qCrop, te.FullVec);
-                    double score = Math.Max(Math.Max(s1, s2), Math.Max(s3, s4));
-                    double prev;
-                    if (!bestPerHero.TryGetValue(te.Hero.id, out prev) || score > prev)
-                        bestPerHero[te.Hero.id] = score;
-                    if (score > best)
-                    {
-                        best = score;
-                        bestHero = te.Hero;
-                    }
-                }
-
-                // Compare gap against the best DIFFERENT hero (so two styles of the same Arcana don't cancel each other!)
-                if (bestHero != null)
-                {
-                    foreach (KeyValuePair<int, double> kv in bestPerHero)
-                    {
-                        if (kv.Key != bestHero.id && kv.Value > secondDistinct)
-                            secondDistinct = kv.Value;
-                    }
-                }
-
-                double gap = best - Math.Max(0, secondDistinct);
-                bool accepted = bestHero != null && (best >= minScore && (gap >= 0.04 || best >= 0.72));
-                if (accepted)
-                {
-                    result.HeroId = bestHero.id;
-                    result.Name = bestHero.name;
-                    result.Confidence = Math.Round(best * 100.0, 1);
-                }
-                return result;
+                return MatchSlotCore(slotBmp, alreadyUsed, minScore, 160.0);
             }
+        }
+
+        public SlotMatch MatchSlotExact(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore)
+        {
+            return MatchSlotCore(slotBmp, alreadyUsed, minScore, 45.0);
+        }
+
+        private SlotMatch MatchSlotCore(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore, double minVar)
+        {
+            SlotMatch result = new SlotMatch();
+            if (ComputeVariance(slotBmp) < minVar) return result;
+
+            float[] qFull = ExtractNormalizedVector(slotBmp, 0.0);
+            float[] qCrop = ExtractNormalizedVector(slotBmp, 0.06);
+
+            List<TemplateEntry> snap;
+            lock (lk) { snap = Templates; }
+
+            double best = -1, secondDistinct = -1;
+            HeroData bestHero = null;
+            Dictionary<int, double> bestPerHero = new Dictionary<int, double>();
+
+            foreach (TemplateEntry te in snap)
+            {
+                if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
+                double s1 = Dot(qFull, te.FullVec);
+                double s2 = Dot(qCrop, te.CropVec);
+                double s3 = Dot(qFull, te.CropVec);
+                double s4 = Dot(qCrop, te.FullVec);
+                double score = Math.Max(Math.Max(s1, s2), Math.Max(s3, s4));
+                double prev;
+                if (!bestPerHero.TryGetValue(te.Hero.id, out prev) || score > prev)
+                    bestPerHero[te.Hero.id] = score;
+                if (score > best)
+                {
+                    best = score;
+                    bestHero = te.Hero;
+                }
+            }
+
+            if (bestHero != null)
+            {
+                foreach (KeyValuePair<int, double> kv in bestPerHero)
+                {
+                    if (kv.Key != bestHero.id && kv.Value > secondDistinct)
+                        secondDistinct = kv.Value;
+                }
+            }
+
+            double gap = best - Math.Max(0, secondDistinct);
+            bool accepted = bestHero != null && (best >= minScore && (gap >= 0.04 || best >= 0.72));
+            if (accepted)
+            {
+                result.HeroId = bestHero.id;
+                result.Name = bestHero.name;
+                result.Confidence = Math.Round(best * 100.0, 1);
+            }
+            return result;
+        }
+
+        public SlotMatch MatchBanSlot(Bitmap slotBmp, HashSet<int> alreadyUsed, double minScore)
+        {
+            SlotMatch result = new SlotMatch();
+            // Do NOT call AutoTrimChrome on CM ban icons (Valve wash-color:#888 darkens bottom armor rows!)
+            if (ComputeVariance(slotBmp) < 18.0) return result;
+
+            float[] qFull = ExtractNormalizedGrayVector(slotBmp, 0.0, true);
+            float[] qCrop = ExtractNormalizedGrayVector(slotBmp, 0.06, true);
+
+            List<TemplateEntry> snap;
+            lock (lk) { snap = Templates; }
+
+            double best = -1, secondDistinct = -1;
+            HeroData bestHero = null;
+            Dictionary<int, double> bestPerHero = new Dictionary<int, double>();
+
+            foreach (TemplateEntry te in snap)
+            {
+                if (alreadyUsed != null && alreadyUsed.Contains(te.Hero.id)) continue;
+                if (te.GrayFullVec == null || te.GrayCropVec == null) continue;
+                double s1 = Dot(qFull, te.GrayFullVec);
+                double s2 = Dot(qCrop, te.GrayCropVec);
+                double s3 = Dot(qFull, te.GrayCropVec);
+                double s4 = Dot(qCrop, te.GrayFullVec);
+                double score = Math.Max(Math.Max(s1, s2), Math.Max(s3, s4));
+                double prev;
+                if (!bestPerHero.TryGetValue(te.Hero.id, out prev) || score > prev)
+                    bestPerHero[te.Hero.id] = score;
+                if (score > best)
+                {
+                    best = score;
+                    bestHero = te.Hero;
+                }
+            }
+
+            if (bestHero != null)
+            {
+                foreach (KeyValuePair<int, double> kv in bestPerHero)
+                {
+                    if (kv.Key != bestHero.id && kv.Value > secondDistinct)
+                        secondDistinct = kv.Value;
+                }
+            }
+
+            double gap = best - Math.Max(0, secondDistinct);
+            bool accepted = bestHero != null && (best >= minScore && (gap >= 0.035 || best >= 0.72));
+            if (accepted)
+            {
+                result.HeroId = bestHero.id;
+                result.Name = bestHero.name;
+                result.Confidence = Math.Round(best * 100.0, 1);
+            }
+            return result;
         }
     }
 
@@ -1157,6 +1301,527 @@ namespace KiruyhaDraft
             List<string> parts = new List<string>();
             foreach (int k in keys) parts.Add(k + ":" + roles[k]);
             return parts;
+        }
+    }
+
+    public class CmPanelRawResult
+    {
+        public List<SlotMatch> RadPicks = new List<SlotMatch>();
+        public List<SlotMatch> DirePicks = new List<SlotMatch>();
+        public List<SlotMatch> RadBans = new List<SlotMatch>();
+        public List<SlotMatch> DireBans = new List<SlotMatch>();
+    }
+
+    public class CmScanResult
+    {
+        public List<int> RadPicks = new List<int>();
+        public List<int> DirePicks = new List<int>();
+        public List<int> RadBans = new List<int>();
+        public List<int> DireBans = new List<int>();
+        public Dictionary<int, int> RadRoles = new Dictionary<int, int>();
+        public Dictionary<int, int> DireRoles = new Dictionary<int, int>();
+        public string DetectedSide = "";
+        public string Signature = "";
+        public string BoundsLabel = "";
+    }
+
+    public static class CaptainsModeScanner
+    {
+        // Derived directly from Valve Panorama CSS (dota_hud_pregame.vcss_c & dota_hud_hero_picking_captains_mode.vcss_c):
+        // #ScreenContainer: width 1920px centered; #HeroPickScreen: margin-top 112px
+        // #MainHeroPickScreenContents: margin-right 200px (16:9), 103px (16:10), 92px (4:3)
+        // #HeroPickRightColumn: width 376px, horizontal-align right
+        // #CaptainsModePicksBans: height 606px, padding 8px
+        //   HeroPick #HeroBox: 71x40px (full color)
+        //   HeroBan  #HeroBox: 57x32px (saturation 0.0, wash #888, red #c00 BanX on inner edge)
+        private const int RefW = 448;  // 376 + 36 left/right margin
+        private const int RefH = 638;  // 606 + 16 top/bottom margin
+        private const int RefPadX = 36;
+        private const int RefPadY = 16;
+
+        public static Rectangle GetPanelScreenRect(CaptureBoundsInfo bi)
+        {
+            double s = Math.Max(0.2, bi.Rect.Height / 1080.0);
+            double vw = bi.Rect.Width / s;
+            double aspect = (double)bi.Rect.Width / Math.Max(1.0, bi.Rect.Height);
+            double marginRight = aspect >= 1.70 ? 200.0 : (aspect >= 1.50 ? 103.0 : 92.0);
+            double scW = Math.Min(1920.0, vw);
+            double scLeft = (vw - scW) * 0.5;
+            double panelRight = scLeft + scW - marginRight;
+            double panelLeft = panelRight - 376.0;
+            double panelTop = 112.0;
+
+            int x = bi.Rect.X + (int)Math.Round((panelLeft - RefPadX) * s);
+            int y = bi.Rect.Y + (int)Math.Round((panelTop - RefPadY) * s);
+            int w = Math.Max(64, (int)Math.Round(RefW * s));
+            int h = Math.Max(100, (int)Math.Round(RefH * s));
+
+            int maxX = bi.Rect.X + bi.Rect.Width;
+            int maxY = bi.Rect.Y + bi.Rect.Height;
+            if (x < bi.Rect.X) x = bi.Rect.X;
+            if (y < bi.Rect.Y) y = bi.Rect.Y;
+            if (x + w > maxX) w = maxX - x;
+            if (y + h > maxY) h = maxY - y;
+            return new Rectangle(x, y, Math.Max(32, w), Math.Max(32, h));
+        }
+
+        public static Bitmap CapturePanel(CaptureBoundsInfo bi)
+        {
+            Rectangle r = GetPanelScreenRect(bi);
+            Bitmap bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(r.X, r.Y, 0, 0, new System.Drawing.Size(r.Width, r.Height), CopyPixelOperation.SourceCopy);
+            }
+            return bmp;
+        }
+
+        private static Bitmap NormalizePanel(Bitmap rawPanel)
+        {
+            Bitmap norm = new Bitmap(RefW, RefH, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(norm))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.DrawImage(rawPanel, 0, 0, RefW, RefH);
+            }
+            return norm;
+        }
+
+        private static int FindColumnCenterX(byte[] buf, int stride, int w, int h)
+        {
+            int bestCx = w / 2;
+            double bestScore = -1e18;
+            int y0 = 40;
+            int y1 = h - 30;
+            for (int cx = (w / 2) - 28; cx <= (w / 2) + 28; cx += 2)
+            {
+                double sym = 0;
+                double centerDark = 0;
+                for (int y = y0; y < y1; y += 3)
+                {
+                    int row = y * stride;
+                    for (int dx = -12; dx <= 12; dx += 4)
+                    {
+                        int x = cx + dx;
+                        if (x < 0 || x >= w) continue;
+                        double lum = 0.299 * buf[row + x * 3 + 2] + 0.587 * buf[row + x * 3 + 1] + 0.114 * buf[row + x * 3 + 0];
+                        centerDark -= lum * 0.25;
+                    }
+                    for (int dx = 48; dx <= 108; dx += 6)
+                    {
+                        int xl = cx - dx;
+                        int xr = cx + dx;
+                        if (xl < 0 || xr >= w) continue;
+                        double ll = 0.299 * buf[row + xl * 3 + 2] + 0.587 * buf[row + xl * 3 + 1] + 0.114 * buf[row + xl * 3 + 0];
+                        double lr = 0.299 * buf[row + xr * 3 + 2] + 0.587 * buf[row + xr * 3 + 1] + 0.114 * buf[row + xr * 3 + 0];
+                        if (ll > 32 && lr > 32) sym += Math.Min(ll, lr);
+                    }
+                }
+                double total = sym + centerDark;
+                if (total > bestScore)
+                {
+                    bestScore = total;
+                    bestCx = cx;
+                }
+            }
+            return bestCx;
+        }
+
+        private static void SampleRowBg(byte[] buf, int stride, int w, int y, out int bgR, out int bgG, out int bgB)
+        {
+            int row = y * stride;
+            int rSum = 0, gSum = 0, bSum = 0, cnt = 0;
+            // Outer margins of the grabbed CM panel are always pure gradient background (#08090D..#171A25)
+            int[] xs = new int[] { 6, 12, 18, 24, w - 25, w - 19, w - 13, w - 7 };
+            foreach (int x in xs)
+            {
+                if (x < 0 || x >= w) continue;
+                bSum += buf[row + x * 3 + 0];
+                gSum += buf[row + x * 3 + 1];
+                rSum += buf[row + x * 3 + 2];
+                cnt++;
+            }
+            if (cnt == 0) { bgR = 16; bgG = 18; bgB = 24; return; }
+            bgR = rSum / cnt;
+            bgG = gSum / cnt;
+            bgB = bSum / cnt;
+        }
+
+        private static List<int[]> FindVerticalSlotBands(byte[] buf, int stride, int w, int h, int xStart, int xEnd)
+        {
+            if (xStart < 0) xStart = 0;
+            if (xEnd > w) xEnd = w;
+            int yStart = 50; // cleanly skip #Titles ("RADIANT" / "DIRE")
+            int yEnd = h - 14;
+            bool[] active = new bool[h];
+            double[] energy = new double[h];
+
+            for (int y = yStart; y < yEnd; y++)
+            {
+                int bgR, bgG, bgB;
+                SampleRowBg(buf, stride, w, y, out bgR, out bgG, out bgB);
+                int row = y * stride;
+                int hits = 0;
+                int samples = 0;
+                double dSum = 0;
+                for (int x = xStart; x < xEnd; x += 2)
+                {
+                    int b = buf[row + x * 3 + 0];
+                    int g = buf[row + x * 3 + 1];
+                    int r = buf[row + x * 3 + 2];
+                    int d = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
+                    dSum += d;
+                    if (d >= 26) hits++;
+                    samples++;
+                }
+                if (samples == 0) continue;
+                double meanD = dSum / samples;
+                energy[y] = meanD;
+                if (hits >= samples * 0.24 && meanD >= 18.0)
+                    active[y] = true;
+            }
+
+            List<int[]> bands = new List<int[]>();
+            int i = yStart;
+            while (i < yEnd)
+            {
+                if (!active[i]) { i++; continue; }
+                int s = i;
+                while (i < yEnd && active[i]) i++;
+                while (i + 1 < yEnd && !active[i] && active[i + 1])
+                {
+                    i += 1;
+                    while (i < yEnd && active[i]) i++;
+                }
+                int e = i - 1;
+                int bh = e - s + 1;
+                if (bh < 21) continue;
+
+                if (bh > 48) SplitTallBand(energy, s, e, bands);
+                else bands.Add(new int[] { s, e });
+            }
+            return bands;
+        }
+
+        private static void SplitTallBand(double[] energy, int s, int e, List<int[]> output)
+        {
+            int bh = e - s + 1;
+            if (bh <= 48)
+            {
+                if (bh >= 21) output.Add(new int[] { s, e });
+                return;
+            }
+            int searchMin = s + 28;
+            int searchMax = Math.Min(e - 24, s + 48);
+            int cut = s + 36;
+            double bestVal = 1e18;
+            for (int y = searchMin; y <= searchMax; y++)
+            {
+                if (energy[y] < bestVal)
+                {
+                    bestVal = energy[y];
+                    cut = y;
+                }
+            }
+            if (cut - s >= 23) output.Add(new int[] { s, cut - 1 });
+            SplitTallBand(energy, cut + 1, e, output);
+        }
+
+        private static Rectangle RefineHorizontalBox(byte[] buf, int stride, int w, int y0, int y1, int bandX0, int bandX1, bool isRadiant)
+        {
+            if (bandX0 < 0) bandX0 = 0;
+            if (bandX1 > w) bandX1 = w;
+            int bh = y1 - y0 + 1;
+            double[] colEnergy = new double[bandX1 - bandX0];
+            for (int x = bandX0; x < bandX1; x++)
+            {
+                int hits = 0;
+                double dSum = 0;
+                int samples = 0;
+                for (int y = y0 + 2; y < y1 - 2; y += 2)
+                {
+                    int bgR, bgG, bgB;
+                    SampleRowBg(buf, stride, w, y, out bgR, out bgG, out bgB);
+                    int row = y * stride;
+                    int b = buf[row + x * 3 + 0];
+                    int g = buf[row + x * 3 + 1];
+                    int r = buf[row + x * 3 + 2];
+                    int d = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
+                    dSum += d;
+                    if (d >= 22) hits++;
+                    samples++;
+                }
+                if (samples == 0) continue;
+                double meanD = dSum / samples;
+                colEnergy[x - bandX0] = (hits >= samples * 0.25 && meanD >= 18.0) ? meanD : 0;
+            }
+
+            int bestL = -1, bestR = -1, bestLen = 0;
+            int k = 0;
+            while (k < colEnergy.Length)
+            {
+                if (colEnergy[k] <= 0) { k++; continue; }
+                int l = k;
+                while (k < colEnergy.Length)
+                {
+                    if (colEnergy[k] > 0) k++;
+                    else if (k + 1 < colEnergy.Length && colEnergy[k + 1] > 0) k += 2;
+                    else if (k + 2 < colEnergy.Length && colEnergy[k + 2] > 0) k += 3;
+                    else if (k + 3 < colEnergy.Length && colEnergy[k + 3] > 0) k += 4;
+                    else break;
+                }
+                int r = k - 1;
+                int len = r - l + 1;
+                if (len > bestLen)
+                {
+                    bestLen = len;
+                    bestL = bandX0 + l;
+                    bestR = bandX0 + r;
+                }
+            }
+
+            if (bestLen < 34) return Rectangle.Empty;
+
+            int expectedW = bh >= 37 ? 71 : 57;
+            if (bestLen > expectedW + 6)
+            {
+                if (isRadiant) bestR = bestL + expectedW - 1;
+                else bestL = bestR - expectedW + 1;
+            }
+            return new Rectangle(bestL, y0, Math.Max(20, bestR - bestL + 1), Math.Max(18, bh));
+        }
+
+        private static void MeasureBanSignals(Bitmap crop, out double meanChroma, out double grayFrac)
+        {
+            meanChroma = 0;
+            grayFrac = 0;
+            int nonRed = 0;
+            int grayCount = 0;
+            BitmapData bd = crop.LockBits(new Rectangle(0, 0, crop.Width, crop.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                byte[] buf = new byte[bd.Stride * crop.Height];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                double cSum = 0;
+                for (int y = 2; y < crop.Height - 2; y++)
+                {
+                    int row = y * bd.Stride;
+                    for (int x = 2; x < crop.Width - 2; x++)
+                    {
+                        int b = buf[row + x * 3 + 0];
+                        int g = buf[row + x * 3 + 1];
+                        int r = buf[row + x * 3 + 2];
+                        if (r > g + 30 && r > b + 30 && r > 70)
+                        {
+                            // ignore red BanX pixels when computing grayness
+                            continue;
+                        }
+                        int mx = Math.Max(r, Math.Max(g, b));
+                        int mn = Math.Min(r, Math.Min(g, b));
+                        int chr = mx - mn;
+                        cSum += chr;
+                        nonRed++;
+                        if (chr <= 10) grayCount++;
+                    }
+                }
+                if (nonRed > 0)
+                {
+                    meanChroma = cSum / nonRed;
+                    grayFrac = (double)grayCount / nonRed;
+                }
+            }
+            finally
+            {
+                crop.UnlockBits(bd);
+            }
+        }
+
+        private static Bitmap CropRect(Bitmap src, Rectangle rect)
+        {
+            Bitmap dst = new Bitmap(rect.Width, rect.Height, PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                g.DrawImage(src, new Rectangle(0, 0, rect.Width, rect.Height), rect, GraphicsUnit.Pixel);
+            }
+            return dst;
+        }
+
+        public static CmPanelRawResult ScanPanel(Bitmap rawPanel, HeroMatcher matcher, HashSet<int> excludeIds, double pickMinConf, double banMinConf)
+        {
+            CmPanelRawResult res = new CmPanelRawResult();
+            if (rawPanel == null || matcher == null || matcher.Count == 0) return res;
+
+            using (Bitmap norm = NormalizePanel(rawPanel))
+            {
+                BitmapData bd = norm.LockBits(new Rectangle(0, 0, norm.Width, norm.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                byte[] buf = new byte[bd.Stride * norm.Height];
+                int stride = bd.Stride;
+                try
+                {
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                }
+                finally
+                {
+                    norm.UnlockBits(bd);
+                }
+
+                int cx = FindColumnCenterX(buf, stride, norm.Width, norm.Height);
+                HashSet<int> used = excludeIds != null ? new HashSet<int>(excludeIds) : new HashSet<int>();
+
+                for (int sideIdx = 0; sideIdx < 2; sideIdx++)
+                {
+                    bool isRad = (sideIdx == 0);
+                    int bandX0 = isRad ? (cx - 128) : (cx + 38);
+                    int bandX1 = isRad ? (cx - 38) : (cx + 128);
+
+                    List<int[]> bands = FindVerticalSlotBands(buf, stride, norm.Width, norm.Height, bandX0, bandX1);
+                    foreach (int[] b in bands)
+                    {
+                        Rectangle box = RefineHorizontalBox(buf, stride, norm.Width, b[0], b[1], bandX0, bandX1, isRad);
+                        if (box.IsEmpty || box.Width < 34 || box.Height < 21) continue;
+
+                        using (Bitmap rawCrop = CropRect(norm, box))
+                        {
+                            double meanChroma;
+                            double grayFrac;
+                            MeasureBanSignals(rawCrop, out meanChroma, out grayFrac);
+
+                            // Locked CM bans are pure grayscale (saturation:0.0, wash #888) so grayFrac >= 0.78
+                            // (Never send a 71x40 Pick like Axe into Bans just because its armor is low-chroma!)
+                            bool looksLikeBan = (grayFrac >= 0.78) || (box.Height <= 34 && meanChroma <= 12.0);
+                            int targetW = looksLikeBan ? 57 : 71;
+                            int targetH = looksLikeBan ? 32 : 40;
+                            int padX = Math.Max(0, (targetW - box.Width) / 2);
+                            int padY = Math.Max(0, (targetH - box.Height) / 2);
+                            Rectangle fullBox = new Rectangle(
+                                Math.Max(0, box.X - padX),
+                                Math.Max(0, box.Y - padY),
+                                Math.Min(norm.Width - Math.Max(0, box.X - padX), Math.Max(box.Width, targetW)),
+                                Math.Min(norm.Height - Math.Max(0, box.Y - padY), Math.Max(box.Height, targetH)));
+
+                            using (Bitmap crop = CropRect(norm, fullBox))
+                            {
+                                if (looksLikeBan)
+                                {
+                                    if ((isRad ? res.RadBans.Count : res.DireBans.Count) >= 7) continue;
+                                    SlotMatch bm = matcher.MatchBanSlot(crop, used, banMinConf);
+                                    if (bm.HeroId > 0)
+                                    {
+                                        used.Add(bm.HeroId);
+                                        if (isRad) res.RadBans.Add(bm);
+                                        else res.DireBans.Add(bm);
+                                    }
+                                }
+                                else
+                                {
+                                    if ((isRad ? res.RadPicks.Count : res.DirePicks.Count) >= 5) continue;
+                                    SlotMatch pm = matcher.MatchSlotExact(crop, used, pickMinConf);
+                                    if (pm.HeroId > 0)
+                                    {
+                                        used.Add(pm.HeroId);
+                                        if (isRad) res.RadPicks.Add(pm);
+                                        else res.DirePicks.Add(pm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return res;
+        }
+    }
+
+    public class CmSlotStabilizer
+    {
+        private class Bucket
+        {
+            public List<int> Locked = new List<int>();
+            public Dictionary<int, int> PendingVotes = new Dictionary<int, int>();
+        }
+
+        private Bucket radPicks = new Bucket();
+        private Bucket direPicks = new Bucket();
+        private Bucket radBans = new Bucket();
+        private Bucket direBans = new Bucket();
+        private int radSideVotes = 0;
+        private int direSideVotes = 0;
+        private string lockedSide = "";
+
+        public void Reset()
+        {
+            radPicks = new Bucket();
+            direPicks = new Bucket();
+            radBans = new Bucket();
+            direBans = new Bucket();
+            radSideVotes = 0;
+            direSideVotes = 0;
+            lockedSide = "";
+        }
+
+        public void UpdateDetectedSide(string side)
+        {
+            if (side == "radiant")
+            {
+                radSideVotes++;
+                if (radSideVotes >= 2 && radSideVotes >= direSideVotes + 1) lockedSide = "radiant";
+            }
+            else if (side == "dire")
+            {
+                direSideVotes++;
+                if (direSideVotes >= 2 && direSideVotes >= radSideVotes + 1) lockedSide = "dire";
+            }
+        }
+
+        private bool IsAlreadyLocked(int heroId)
+        {
+            return radPicks.Locked.Contains(heroId) || direPicks.Locked.Contains(heroId) ||
+                   radBans.Locked.Contains(heroId) || direBans.Locked.Contains(heroId);
+        }
+
+        public void UpdateHero(string bucketName, int heroId, double confidence, int maxCount, double instantConf)
+        {
+            if (heroId <= 0 || IsAlreadyLocked(heroId)) return;
+            Bucket b = bucketName == "rp" ? radPicks : (bucketName == "dp" ? direPicks : (bucketName == "rb" ? radBans : direBans));
+            if (b.Locked.Count >= maxCount) return;
+
+            if (confidence >= instantConf)
+            {
+                b.Locked.Add(heroId);
+                b.PendingVotes.Remove(heroId);
+                return;
+            }
+            int v;
+            b.PendingVotes.TryGetValue(heroId, out v);
+            v++;
+            if (v >= 2)
+            {
+                b.Locked.Add(heroId);
+                b.PendingVotes.Remove(heroId);
+            }
+            else
+            {
+                b.PendingVotes[heroId] = v;
+            }
+        }
+
+        public CmScanResult BuildStableResult(string boundsLabel, Dictionary<int, int> radRoles, Dictionary<int, int> direRoles)
+        {
+            CmScanResult r = new CmScanResult();
+            r.RadPicks = new List<int>(radPicks.Locked);
+            r.DirePicks = new List<int>(direPicks.Locked);
+            r.RadBans = new List<int>(radBans.Locked);
+            r.DireBans = new List<int>(direBans.Locked);
+            r.RadRoles = radRoles != null ? new Dictionary<int, int>(radRoles) : new Dictionary<int, int>();
+            r.DireRoles = direRoles != null ? new Dictionary<int, int>(direRoles) : new Dictionary<int, int>();
+            r.DetectedSide = lockedSide;
+            r.BoundsLabel = boundsLabel;
+            r.Signature = string.Join(",", r.RadPicks.ConvertAll(x => x.ToString()).ToArray()) + "|" +
+                          string.Join(",", r.DirePicks.ConvertAll(x => x.ToString()).ToArray()) + "|" +
+                          string.Join(",", r.RadBans.ConvertAll(x => x.ToString()).ToArray()) + "|" +
+                          string.Join(",", r.DireBans.ConvertAll(x => x.ToString()).ToArray()) + "|" +
+                          r.DetectedSide;
+            return r;
         }
     }
 
